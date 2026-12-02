@@ -15,7 +15,10 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   const send = (method, params = {}) => new Promise((r) => { const i = ++id; pend.set(i, r); ws.send(JSON.stringify({ id: i, method, params })); });
   await send('Runtime.enable'); await send('Log.enable'); await send('Page.enable');
   await send('Page.navigate', { url }); await sleep(3000);
-  for (const e of evals) { if (e.startsWith('sleep:')) { await sleep(+e.slice(6)); continue; } const r = await send('Runtime.evaluate', { expression: e, awaitPromise: true, returnByValue: true }); console.log('eval>', JSON.stringify(r.result?.result?.value ?? r.result?.exceptionDetails?.exception?.description).slice(0, 600)); }
+  for (const e of evals) {
+    if (e.startsWith('click:')) { const [x, y] = e.slice(6).split(',').map(Number); for (const type of ['mousePressed', 'mouseReleased']) await send('Input.dispatchMouseEvent', { type, x, y, button: 'left', clickCount: 1 }); continue; }
+    if (e.startsWith('type:')) { for (const ch of e.slice(5)) { await send('Input.dispatchKeyEvent', { type: 'keyDown', text: ch, key: ch, unmodifiedText: ch }); await send('Input.dispatchKeyEvent', { type: 'keyUp', key: ch }); await sleep(40); } continue; }
+    if (e.startsWith('sleep:')) { await sleep(+e.slice(6)); continue; } const r = await send('Runtime.evaluate', { expression: e, awaitPromise: true, returnByValue: true }); console.log('eval>', JSON.stringify(r.result?.result?.value ?? r.result?.exceptionDetails?.exception?.description).slice(0, 600)); }
   const s = await send('Page.captureScreenshot', { format: 'png' }); fs.writeFileSync(png, Buffer.from(s.result.data, 'base64'));
   ws.close(); ch.kill(); process.exit(0);
 })();

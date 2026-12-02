@@ -90,6 +90,8 @@ kbd { font: 11px var(--mono); background: var(--bg3); border: 1px solid var(--li
 #terms { flex: 1; position: relative; min-height: 0; background: #141517; }
 .term-wrap { position: absolute; inset: 0; padding: 4px 0 0 6px; display: none; }
 .term-wrap.active { display: block; }
+.term-wrap::before { content: ""; position: absolute; left: 0; top: 0; bottom: 0; width: 2px; background: transparent; }
+.term-wrap.focused::before { background: var(--accent); }
 .term-wrap .xterm { height: 100%; }
 .term-wrap.dragover::after { content: "Drop to send to the session (files are uploaded to the host)"; position: absolute; inset: 8px; border: 2px dashed var(--accent); border-radius: 8px; display: flex; align-items: center; justify-content: center; background: rgba(217,119,87,.08); color: var(--accent); font-weight: 600; pointer-events: none; }
 .term-banner { position: absolute; top: 8px; right: 16px; z-index: 5; padding: 4px 10px; border-radius: 4px; font-size: 12px; background: var(--bg3); border: 1px solid var(--line); }
@@ -122,3 +124,15 @@ kbd { font: 11px var(--mono); background: var(--bg3); border: 1px solid var(--li
 #ctxmenu div { padding: 4px 14px; cursor: pointer; }
 #ctxmenu div:hover { background: var(--sel); }
 #ctxmenu hr { border: 0; border-top: 1px solid var(--line); margin: 4px 0; }
+
+.dirbrowser { border: 1px solid var(--line); border-radius: 4px; margin-top: 4px; background: var(--bg2); position: relative; }
+.db-crumbs { padding: 5px 8px; border-bottom: 1px solid var(--line); font: 12px var(--mono); white-space: nowrap; overflow-x: auto; }
+.db-crumb { cursor: pointer; color: var(--fg); }
+.db-crumb:hover { color: var(--accent); text-decoration: underline; }
+.db-list { max-height: 230px; overflow: auto; padding: 2px 0; }
+.db-item { padding: 3px 10px; cursor: pointer; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.db-item:hover { background: var(--sel); }
+.db-msg { padding: 6px 10px; font-size: 12px; }
+.db-hidden { position: absolute; right: 8px; top: 4px; font-size: 11px; color: var(--dim); display: flex !important; align-items: center; gap: 3px; margin: 0 !important; }
+.db-hidden input { width: auto !important; margin: 0; }
+.modal { max-height: 86vh; overflow: auto; }

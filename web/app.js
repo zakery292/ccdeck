@@ -62,6 +62,7 @@ function modal(title, fields, okLabel = 'OK') {
       el.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); submit(); } });
       inputs[f.key] = el;
       const extra = [];
+      if (f.type === 'dir') extra.push(dirBrowser(el, () => inputs[f.hostKey].value, inputs[f.hostKey]));
       if (f.list) extra.push(h('datalist', { id: 'dl-' + f.key }, f.list.map((v) => h('option', { value: v }))));
       if (f.chips) extra.push(h('div', { class: 'chips', style: 'margin-top:4px' }, f.chips.map((c) =>
         h('button', { type: 'button', onclick: () => { el.value = c.value; el.focus(); } }, c.label)))) ;
@@ -76,6 +77,49 @@ function modal(title, fields, okLabel = 'OK') {
     const first = Object.values(inputs)[0];
     if (first) setTimeout(() => { first.focus(); first.select && first.select(); }, 0);
   });
+}
+// folder browser under a path input: click folders to walk, the input always holds the choice
+function dirBrowser(input, getHost, hostSelect) {
+  const crumbs = h('div', { class: 'db-crumbs' });
+  const list = h('div', { class: 'db-list' });
+  const box = h('div', { class: 'dirbrowser' }, crumbs, list);
+  let seq = 0;
+  async function load(path) {
+    const my = ++seq;
+    list.innerHTML = '';
+    list.append(h('div', { class: 'dim db-msg' }, 'loading…'));
+    try {
+      await server.call({ t: 'connect', host: getHost() });
+      const r = await server.rpc(getHost(), 'ls', { path: path || '~' });
+      if (my !== seq) return;
+      input.value = r.path;
+      crumbs.innerHTML = '';
+      const parts = r.path.split('/').filter(Boolean);
+      crumbs.append(h('span', { class: 'db-crumb', onclick: () => load('/') }, '/'));
+      parts.forEach((p, i) => crumbs.append(h('span', { class: 'db-crumb', onclick: () => load('/' + parts.slice(0, i + 1).join('/')) }, p), h('span', { class: 'dim' }, '/')));
+      crumbs.append(h('span', { class: 'db-crumb dim', title: 'home', onclick: () => load('~') }, ' ⌂'));
+      list.innerHTML = '';
+      const dirs = r.items.filter((i) => i.dir);
+      const showHidden = box.classList.contains('hidden-on');
+      if (r.path !== '/') list.append(h('div', { class: 'db-item', onclick: () => load(dirname(r.path)) }, '↑ ..'));
+      for (const d of dirs) {
+        if (!showHidden && d.name.startsWith('.')) continue;
+        list.append(h('div', { class: 'db-item', ondblclick: () => input.closest('.modal').querySelector('.primary').click(),
+          onclick: () => load(joinp(r.path, d.name)) }, '📁 ' + d.name));
+      }
+      if (!dirs.length) list.append(h('div', { class: 'dim db-msg' }, 'no subfolders'));
+    } catch (e) {
+      if (my === seq) { list.innerHTML = ''; list.append(h('div', { class: 'db-msg', style: 'color:var(--bad)' }, e.message)); }
+    }
+  }
+  const hid = h('label', { class: 'db-hidden' }, h('input', { type: 'checkbox', onchange: (e) => { box.classList.toggle('hidden-on', e.target.checked); load(input.value); } }), ' show hidden');
+  box.append(hid);
+  let t;
+  input.addEventListener('input', () => { clearTimeout(t); t = setTimeout(() => { if (input.value.endsWith('/')) load(input.value); }, 300); });
+  input.addEventListener('blur', () => setTimeout(() => load(input.value), 150));
+  if (hostSelect) hostSelect.addEventListener('change', () => load('~'));
+  setTimeout(() => load(input.value), 0);
+  return box;
 }
 const confirmBox = async (msg, ok = 'Yes') => (await modal(msg, [], ok)) !== null;
 function ctxmenu(e, items) {
@@ -261,9 +305,9 @@ async function newSession(host, cwd) {
   if (!cwd) cwd = (ui.explorer.host === host && ui.explorer.path) || activeTerm?.meta?.cwd || x?.info?.home || '~';
   const r = await modal('New session', [
     { key: 'host', label: 'Host', type: 'select', value: host, options: [...hosts.keys()] },
-    { key: 'cwd', label: 'Working directory', value: cwd },
+    { key: 'cwd', label: 'Working directory — click folders to browse', type: 'dir', hostKey: 'host', value: cwd },
     { key: 'cmd', label: 'Command', value: 'claude', chips: CMD_CHIPS, hint: 'Empty = plain login shell. Runs in a login shell, so PATH/nvm from your rc files apply.' },
-    { key: 'name', label: 'Name (optional)', value: '', placeholder: basename(cwd) },
+    { key: 'name', label: 'Name (optional)', value: '', placeholder: 'defaults to the folder name' },
   ], 'Start');
   if (!r) return;
   try {
@@ -327,12 +371,23 @@ class TermTab {
     this.el.addEventListener('dragover', (e) => { e.preventDefault(); this.el.classList.add('dragover'); });
     this.el.addEventListener('dragleave', () => this.el.classList.remove('dragover'));
     this.el.addEventListener('drop', (e) => this.onDrop(e));
+    this.el.addEventListener('mousedown', () => setTimeout(() => this.term.focus(), 0));
+    term.textarea.addEventListener('focus', () => this.el.classList.add('focused'));
+    term.textarea.addEventListener('blur', () => this.el.classList.remove('focused'));
     this.ro = new ResizeObserver(() => this.doFit());
     this.ro.observe(this.el);
     this.tab = null;
   }
   input(bytes) {
-    if (this.replaying || !this.att) return; // drop terminal query replies generated by replayed output
+    if (!this.att) return;
+    if (this.replaying) {
+      // while old output is replayed, xterm answers the queries in it (cursor position, device
+      // attributes, focus...). Strip those auto-replies so they don't land in Claude's prompt,
+      // but never drop what the user actually types.
+      const txt = dec.decode(bytes).replace(/\x1b\[[?>=]?[0-9;]*[Rcn]|\x1b\[[IO]|\x1b\][0-9]+;[^\x07\x1b]*(\x07|\x1b\\)|\x1bP[^\x1b]*\x1b\\/g, '');
+      if (!txt) return;
+      bytes = enc.encode(txt);
+    }
     server.frame('D', this.att, bytes);
   }
   onKey(e) {
@@ -408,6 +463,8 @@ class TermTab {
         const hello = JSON.parse(dec.decode(payload));
         this.term.reset();
         this.replaying = true;
+        clearTimeout(this.replayTimer);
+        this.replayTimer = setTimeout(() => { this.replaying = false; }, 4000); // never get stuck
         this.setState(hello.exited ? 'exited' : 'live');
         break;
       }
@@ -415,6 +472,8 @@ class TermTab {
       case 'Z':
         this.term.write('', () => {
           this.replaying = false;
+          clearTimeout(this.replayTimer);
+          if (this === activeTerm && (document.activeElement === document.body || !$('#main').contains(document.activeElement) || $('#main').classList.contains('no-editor'))) focusTerm();
           if (this.state === 'live') this.setState('live');
           // the holder jiggles the pty size so the app repaints; make sure our size is current
           server.frame('R', this.att, enc.encode(JSON.stringify({ cols: this.term.cols, rows: this.term.rows })));
@@ -517,6 +576,13 @@ function activateTerm(t) {
   renderHosts();
   updateStatus();
   save();
+}
+function focusTerm() {
+  if (activeTerm && !$('#modal-root').children.length) requestAnimationFrame(() => activeTerm && activeTerm.term.focus());
+}
+function toggleEditor() {
+  const hidden = $('#main').classList.toggle('no-editor');
+  if (hidden) focusTerm(); else if (editor && activeFile) editor.focus();
 }
 function updateEmpty() { $('#term-empty').hidden = terms.size > 0; }
 function updateStatus() {
@@ -713,14 +779,14 @@ async function openFile(host, path, activate = true) {
   save();
   return f;
 }
-function activateFile(f) {
+function activateFile(f, focus = true) {
   if (activeFile && editor) activeFile.view = editor.saveViewState();
   activeFile = f;
   $('#main').classList.remove('no-editor');
   $('#editor-host .empty')?.remove();
   editor.setModel(f.model);
   if (f.view) editor.restoreViewState(f.view);
-  editor.focus();
+  if (focus) editor.focus();
   for (const x of files.values()) x.tab.classList.toggle('active', x === f);
   save();
 }
@@ -807,7 +873,7 @@ function setupDividers() {
 document.addEventListener('keydown', (e) => {
   const k = e.key.toLowerCase();
   if (e.ctrlKey && e.shiftKey && k === 'n') { e.preventDefault(); newSession(); }
-  else if (e.ctrlKey && e.shiftKey && k === 'e') { e.preventDefault(); $('#main').classList.toggle('no-editor'); }
+  else if (e.ctrlKey && e.shiftKey && k === 'e') { e.preventDefault(); toggleEditor(); }
   else if (e.altKey && /^[1-9]$/.test(e.key)) {
     const t = [...terms.values()][+e.key - 1];
     if (t) { e.preventDefault(); activateTerm(t); }
@@ -819,7 +885,7 @@ function boot() {
   const tabs = $('#term-tabs');
   tabs.append(h('span', { class: 'spacer' }),
     h('button', { class: 'tb-btn', title: 'Send image/file to the active session', onclick: () => activeTerm && pickFiles((fs) => activeTerm.sendFiles(fs)) }, 'Attach…'),
-    h('button', { class: 'tb-btn', title: 'Toggle editor (Ctrl+Shift+E)', onclick: () => $('#main').classList.toggle('no-editor') }, 'Editor'),
+    h('button', { class: 'tb-btn', title: 'Toggle editor (Ctrl+Shift+E)', onclick: () => toggleEditor() }, 'Editor'),
     h('button', { class: 'tb-btn', title: 'New session (Ctrl+Shift+N)', onclick: () => newSession() }, '＋ New'));
   $('#main').classList.add('no-editor');
   setupDividers();
@@ -845,7 +911,8 @@ function boot() {
       const fl = ui.files.slice(); const af = ui.activeFile;
       for (const f of fl) await openFile(f.host, f.path, false).catch(() => {});
       const fa = files.get(af) || [...files.values()][0];
-      if (fa) activateFile(fa);
+      if (fa) activateFile(fa, false);
+      focusTerm();
     } else {
       // server restarted: reattach the visible tab now, the rest when they're activated
       if (activeTerm) activeTerm.attach();
