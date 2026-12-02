@@ -136,3 +136,16 @@ kbd { font: 11px var(--mono); background: var(--bg3); border: 1px solid var(--li
 .db-hidden { position: absolute; right: 8px; top: 4px; font-size: 11px; color: var(--dim); display: flex !important; align-items: center; gap: 3px; margin: 0 !important; }
 .db-hidden input { width: auto !important; margin: 0; }
 .modal { max-height: 86vh; overflow: auto; }
+
+.ws-root { display: flex; align-items: center; gap: 4px; padding: 3px 8px; cursor: pointer; font-weight: 700; font-size: 11px; letter-spacing: .04em; text-transform: uppercase; border-top: 1px solid var(--line); user-select: none; }
+.ws-root:first-child { border-top: 0; }
+.ws-root:hover { background: var(--bg3); }
+.ws-root .tw { width: 12px; color: var(--dim); text-align: center; font-size: 10px; }
+.ws-root .nm { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ws-root .ws-host { font-weight: 400; color: var(--dim); text-transform: none; letter-spacing: 0; overflow: hidden; text-overflow: ellipsis; max-width: 45%; white-space: nowrap; }
+.ws-root .btns { display: none; gap: 2px; }
+.ws-root:hover .btns { display: flex; }
+.ws-root:hover .ws-host { display: none; }
+.ws-root.droptarget { outline: 1px dashed var(--accent); }
+.ws-empty { padding: 14px 12px; display: flex; flex-direction: column; gap: 8px; align-items: stretch; }
+.ws-empty p { margin: 0; }

@@ -35,6 +35,7 @@ function save() {
     ui.activeTerm = activeTerm ? activeTerm.key : null;
     ui.files = [...files.values()].map((f) => ({ host: f.host, path: f.path }));
     ui.activeFile = activeFile ? activeFile.key : null;
+    workspace();
     localStorage.setItem(STORE_KEY, JSON.stringify(ui));
   }, 200);
 }
@@ -204,7 +205,7 @@ async function refreshHosts() {
   // connect hosts we have open things on, plus any that aren't collapsed
   for (const x of hosts.values()) if (!ui.collapsed[x.name] && x.state === 'idle') connectHost(x.name);
   renderHosts();
-  renderExplorerHosts();
+  renderTree();
 }
 function connectHost(name) {
   return server.call({ t: 'connect', host: name }).then(() => listSessions(name)).catch(() => {});
@@ -226,6 +227,7 @@ async function listSessions(name) {
       const s = x.sessions.find((s) => s.id === t.id);
       if (s) t.updateMeta(s);
       if (s && s.state === 'running' && t === activeTerm && t.state === 'dead') t.attach();
+      if (!s && t.state === 'dead') { toast(`Session ${t.meta.name || t.id} no longer exists on ${name} — tab closed`); t.close(); }
     }
   } catch {}
 }
@@ -241,7 +243,7 @@ function renderHosts() {
         oncontextmenu: (e) => ctxmenu(e, [
           ['New session…', () => newSession(x.name)],
           ['Reconnect', () => server.call({ t: 'disconnectHost', host: x.name }).then(() => connectHost(x.name))],
-          ['Browse files here', () => setExplorer(x.name, x.info?.home || '~')],
+          ['Add folder from this host…', () => addFolder(x.name, null)],
           '-', ['Remove host from list', async () => { if (await confirmBox(`Remove ${x.name} from the list? (sessions on it keep running)`, 'Remove')) server.call({ t: 'removeHost', name: x.name }); }],
         ]) },
         h('span', { class: 'tw dim' }, collapsed ? '▸' : '▾'),
@@ -274,7 +276,7 @@ function sessMenu(host, s) {
   return [
     ['Open', () => openTerm(host, s.id, s)],
     ['Rename…', () => renameSession(host, s)],
-    ['Browse cwd', () => setExplorer(host, s.cwd)],
+    ['Show folder in explorer', () => setExplorer(host, s.cwd)],
     ['New session here…', () => newSession(host, s.cwd)],
     '-', [s.state === 'running' ? 'Kill session' : 'Remove', () => killSession(host, s)],
   ];
@@ -300,9 +302,10 @@ const CMD_CHIPS = [
   { label: 'shell', value: '' },
 ];
 async function newSession(host, cwd) {
-  if (!host) host = activeTerm?.host || ui.explorer.host || [...hosts.keys()][0];
+  const loc = targetLoc();
+  if (!host) host = activeTerm?.host || loc?.host || [...hosts.keys()][0];
   const x = hosts.get(host);
-  if (!cwd) cwd = (ui.explorer.host === host && ui.explorer.path) || activeTerm?.meta?.cwd || x?.info?.home || '~';
+  if (!cwd) cwd = (loc && loc.host === host && loc.dir) || (activeTerm?.host === host && activeTerm.meta?.cwd) || x?.info?.home || '~';
   const r = await modal('New session', [
     { key: 'host', label: 'Host', type: 'select', value: host, options: [...hosts.keys()] },
     { key: 'cwd', label: 'Working directory — click folders to browse', type: 'dir', hostKey: 'host', value: cwd },
@@ -544,7 +547,7 @@ function openTerm(host, id, meta, activate = true) {
         ['Detach (keep running)', () => t.close()],
         ['Rename…', () => renameSession(host, t.meta)],
         ['Send image/file…', () => pickFiles((fs) => t.sendFiles(fs))],
-        ['Browse cwd', () => setExplorer(host, t.meta.cwd)],
+        ['Show folder in explorer', () => setExplorer(host, t.meta.cwd)],
         ['Reattach', () => t.attach()],
         '-', ['Kill session', () => killSession(host, t.meta)],
       ]) },
@@ -572,7 +575,7 @@ function activateTerm(t) {
     t.term.focus();
     if (server.up && (!t.att || t.state === 'dead')) t.attach();
   });
-  if (t.meta?.cwd && ui.followTerm !== false) setExplorer(t.host, t.meta.cwd, true);
+  if (!workspace().length) renderTree(); // refresh the "Add <cwd>" shortcut
   renderHosts();
   updateStatus();
   save();
@@ -609,33 +612,99 @@ const expanded = new Set(JSON.parse(localStorage.getItem('ccdeck.expanded') || '
 let selectedNode = null;
 function saveExpanded() { localStorage.setItem('ccdeck.expanded', JSON.stringify([...expanded].slice(-500))); }
 
-function renderExplorerHosts() {
-  const sel = $('#explorer-host');
-  sel.innerHTML = '';
-  for (const n of hosts.keys()) sel.append(h('option', { value: n, selected: n === ui.explorer.host }, n));
+// The explorer is a multi-root workspace (like VS Code's "Add Folder to Workspace").
+// Roots can be on different hosts. Persisted in ui.workspace.
+const rootKey = (r) => 'root:' + r.host + ':' + r.path;
+const within = (p, root) => p === root || p.startsWith(root.endsWith('/') ? root : root + '/');
+function workspace() {
+  if (!Array.isArray(ui.workspace)) {
+    ui.workspace = ui.explorer && ui.explorer.path ? [{ host: ui.explorer.host, path: ui.explorer.path }] : [];
+  }
+  return ui.workspace;
 }
-async function setExplorer(host, path, soft = false) {
-  if (soft && ui.explorer.host === host && ui.explorer.path === path) return;
-  ui.explorer = { host, path };
-  $('#explorer-host').value = host;
-  $('#explorer-path').value = path;
-  save();
-  renderTree();
+async function addFolder(host, path) {
+  if (!host || !path) {
+    host = host || activeTerm?.host || workspace()[0]?.host || [...hosts.keys()][0];
+    const r = await modal('Add folder to workspace', [
+      { key: 'host', label: 'Host', type: 'select', value: host, options: [...hosts.keys()] },
+      { key: 'path', label: 'Folder — click to browse, double-click to add', type: 'dir', hostKey: 'host', value: path || activeTerm?.meta?.cwd || hosts.get(host)?.info?.home || '~' },
+    ], 'Add');
+    if (!r) return;
+    host = r.host; path = r.path;
+  }
+  path = path.replace(/(.)\/+$/, '$1');
+  if (!workspace().some((w) => w.host === host && w.path === path)) workspace().push({ host, path });
+  expanded.add(rootKey({ host, path }));
+  saveExpanded(); save(); renderTree();
+}
+function removeFolder(root) {
+  ui.workspace = workspace().filter((w) => !(w.host === root.host && w.path === root.path));
+  save(); renderTree();
+}
+// "Browse cwd" / "Reveal": expand inside an existing root, otherwise add it as a root
+async function setExplorer(host, path) {
+  if (!path || path === '~') { await server.call({ t: 'connect', host }); path = (await server.rpc(host, 'ls', { path: '~' })).path; }
+  const root = workspace().filter((w) => w.host === host && within(path, w.path)).sort((x, y) => y.path.length - x.path.length)[0];
+  if (!root) return addFolder(host, path);
+  expanded.add(rootKey(root));
+  let cur = root.path;
+  for (const part of path.slice(root.path.length).split('/').filter(Boolean)) { cur = joinp(cur, part); expanded.add(host + ':' + cur); }
+  saveExpanded();
+  await renderTree();
+  setTimeout(() => document.querySelector(`.node[title="${CSS.escape(path)}"]`)?.scrollIntoView({ block: 'center' }), 400);
 }
 async function renderTree() {
-  const { host, path } = ui.explorer;
   const root = $('#tree');
-  if (!host || !hosts.has(host)) { root.innerHTML = ''; return; }
   root.innerHTML = '';
-  const box = h('div');
-  root.append(box);
-  try {
-    await server.call({ t: 'connect', host });
-    const r = await server.rpc(host, 'ls', { path: path || '~' });
-    if (!path || path === '~') { ui.explorer.path = r.path; $('#explorer-path').value = r.path; save(); }
-    renderDir(box, host, r, 0);
-  } catch (e) {
-    box.append(h('div', { class: 'dim', style: 'padding:6px 10px' }, e.message));
+  const ws = workspace();
+  if (!ws.length) {
+    root.append(h('div', { class: 'ws-empty' },
+      h('p', { class: 'dim' }, 'No folders in the workspace.'),
+      h('button', { class: 'primary', onclick: () => addFolder() }, 'Add folder…'),
+      activeTerm?.meta?.cwd ? h('button', { onclick: () => addFolder(activeTerm.host, activeTerm.meta.cwd) }, `Add ${basename(activeTerm.meta.cwd)} (${activeTerm.host})`) : null));
+    return;
+  }
+  const multiHost = new Set(ws.map((w) => w.host)).size > 1 || ws[0].host !== 'local';
+  for (const w of ws) {
+    const k = rootKey(w);
+    const kids = h('div');
+    const open = expanded.has(k) || !localStorage.getItem('ccdeck.seen.' + k);
+    localStorage.setItem('ccdeck.seen.' + k, '1');
+    if (open) expanded.add(k);
+    const tw = h('span', { class: 'tw' }, open ? '▾' : '▸');
+    const head = h('div', { class: 'ws-root', title: `${w.host}:${w.path}`,
+      onclick: () => {
+        selectedNode = { host: w.host, path: w.path, dir: true };
+        if (expanded.has(k)) { expanded.delete(k); kids.innerHTML = ''; tw.textContent = '▸'; }
+        else { expanded.add(k); tw.textContent = '▾'; loadRoot(); }
+        saveExpanded();
+      },
+      oncontextmenu: (e) => ctxmenu(e, [
+        ['New session here…', () => newSession(w.host, w.path)],
+        ['New file…', () => newFileIn(w.host, w.path)], ['New folder…', () => newDirIn(w.host, w.path)],
+        ['Upload files here…', () => pickFiles((fs) => uploadTo(w.host, w.path, fs))],
+        ['Paste path into terminal', () => activeTerm && activeTerm.term.paste(shq(w.path) + ' ')],
+        ['Copy path', () => navigator.clipboard.writeText(w.path)],
+        ['Refresh', () => renderTree()],
+        '-', ['Remove folder from workspace', () => removeFolder(w)],
+      ]) },
+      tw, h('span', { class: 'nm' }, basename(w.path)),
+      multiHost ? h('span', { class: 'ws-host' }, w.host) : null,
+      h('span', { class: 'btns' },
+        h('button', { title: 'New session here', onclick: (e) => { e.stopPropagation(); newSession(w.host, w.path); } }, '▶'),
+        h('button', { title: 'New file', onclick: (e) => { e.stopPropagation(); newFileIn(w.host, w.path); } }, '＋'),
+        h('button', { title: 'Remove from workspace', onclick: (e) => { e.stopPropagation(); removeFolder(w); } }, '×')));
+    head.addEventListener('dragover', (e) => { if (e.dataTransfer.types.includes('Files')) { e.preventDefault(); head.classList.add('droptarget'); } });
+    head.addEventListener('dragleave', () => head.classList.remove('droptarget'));
+    head.addEventListener('drop', (e) => { e.preventDefault(); head.classList.remove('droptarget'); uploadTo(w.host, w.path, [...e.dataTransfer.files]); });
+    root.append(head, kids);
+    const loadRoot = async () => {
+      kids.innerHTML = '';
+      kids.append(h('div', { class: 'dim', style: 'padding-left:24px' }, hosts.get(w.host)?.state === 'up' ? 'loading…' : `connecting to ${w.host}…`));
+      try { await server.call({ t: 'connect', host: w.host }); } catch (e) { kids.innerHTML = ''; return kids.append(h('div', { class: 'dim', style: 'padding-left:24px' }, e.message)); }
+      loadInto(kids, w.host, w.path, 1);
+    };
+    if (open) loadRoot();
   }
 }
 function renderDir(box, host, listing, depth) {
@@ -687,7 +756,7 @@ function nodeMenu(host, p, isDir, parent) {
   const dir = isDir ? p : parent;
   const items = [];
   if (!isDir) items.push(['Open', () => openFile(host, p)]);
-  if (isDir) items.push(['Open as explorer root', () => setExplorer(host, p)], ['New session here…', () => newSession(host, p)]);
+  if (isDir) items.push(['New session here…', () => newSession(host, p)], ['Add folder to workspace', () => addFolder(host, p)]);
   items.push(
     ['Paste path into terminal', () => { if (activeTerm) { activeTerm.term.paste(shq(p) + ' '); activeTerm.term.focus(); } }],
     ['Copy path', () => navigator.clipboard.writeText(p)],
@@ -707,9 +776,10 @@ function nodeMenu(host, p, isDir, parent) {
   );
   return items;
 }
-function targetDir() {
-  if (selectedNode && selectedNode.host === ui.explorer.host) return selectedNode.dir ? selectedNode.path : dirname(selectedNode.path);
-  return ui.explorer.path;
+function targetLoc() {
+  if (selectedNode) return { host: selectedNode.host, dir: selectedNode.dir ? selectedNode.path : dirname(selectedNode.path) };
+  const w = workspace()[0];
+  return w ? { host: w.host, dir: w.path } : null;
 }
 async function newFileIn(host, dir) {
   const r = await modal('New file', [{ key: 'name', label: `In ${dir}`, value: '' }], 'Create');
@@ -891,11 +961,9 @@ function boot() {
   setupDividers();
   $('#btn-add-host').onclick = addHost;
   $('#btn-refresh').onclick = renderTree;
-  $('#btn-up').onclick = () => setExplorer(ui.explorer.host, dirname(ui.explorer.path));
-  $('#btn-new-file').onclick = () => newFileIn(ui.explorer.host, targetDir());
-  $('#btn-new-dir').onclick = () => newDirIn(ui.explorer.host, targetDir());
-  $('#explorer-host').onchange = (e) => setExplorer(e.target.value, '~');
-  $('#explorer-path').addEventListener('keydown', (e) => { if (e.key === 'Enter') setExplorer(ui.explorer.host, e.target.value.trim() || '~'); });
+  $('#btn-add-folder').onclick = () => addFolder();
+  $('#btn-new-file').onclick = () => { const l = targetLoc(); l ? newFileIn(l.host, l.dir) : addFolder(); };
+  $('#btn-new-dir').onclick = () => { const l = targetLoc(); l ? newDirIn(l.host, l.dir) : addFolder(); };
 
   let restored = false;
   server.onOpen.push(async () => {
@@ -906,8 +974,7 @@ function boot() {
       const a = terms.get(ui.activeTerm) || [...terms.values()][0];
       if (a) activateTerm(a);
       updateEmpty();
-      if (ui.explorer.host && hosts.has(ui.explorer.host)) setExplorer(ui.explorer.host, ui.explorer.path || '~');
-      else if (hosts.size) setExplorer([...hosts.keys()][0], '~');
+      renderTree();
       const fl = ui.files.slice(); const af = ui.activeFile;
       for (const f of fl) await openFile(f.host, f.path, false).catch(() => {});
       const fa = files.get(af) || [...files.values()][0];

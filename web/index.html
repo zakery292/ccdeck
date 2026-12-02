@@ -24,18 +24,14 @@
     <div class="hdivider" id="side-divider"></div>
     <section id="explorer-pane">
       <header class="pane-head">
-        <span>EXPLORER</span>
+        <span>WORKSPACE</span>
         <span class="actions">
-          <button id="btn-new-file" title="New file">＋file</button>
-          <button id="btn-new-dir" title="New folder">＋dir</button>
-          <button id="btn-up" title="Parent folder">↑</button>
+          <button id="btn-add-folder" title="Add folder to workspace">＋folder</button>
+          <button id="btn-new-file" title="New file in selected folder">＋file</button>
+          <button id="btn-new-dir" title="New subfolder in selected folder">＋dir</button>
           <button id="btn-refresh" title="Refresh">⟳</button>
         </span>
       </header>
-      <div id="explorer-root">
-        <select id="explorer-host"></select>
-        <input id="explorer-path" spellcheck="false">
-      </div>
       <div id="tree"></div>
     </section>
   </aside>
