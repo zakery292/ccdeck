@@ -149,3 +149,5 @@ kbd { font: 11px var(--mono); background: var(--bg3); border: 1px solid var(--li
 .ws-root.droptarget { outline: 1px dashed var(--accent); }
 .ws-empty { padding: 14px 12px; display: flex; flex-direction: column; gap: 8px; align-items: stretch; }
 .ws-empty p { margin: 0; }
+.modal label.check { display: flex; align-items: center; gap: 6px; color: var(--fg); margin-top: 12px; }
+.toast button { font-size: 12px; }

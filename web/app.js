@@ -52,12 +52,17 @@ function modal(title, fields, okLabel = 'OK') {
     const root = $('#modal-root');
     const inputs = {};
     const close = (v) => { root.innerHTML = ''; document.removeEventListener('keydown', onKey, true); resolve(v); };
-    const submit = () => { const out = {}; for (const [k, el] of Object.entries(inputs)) out[k] = el.value; close(out); };
+    const submit = () => { const out = {}; for (const [k, el] of Object.entries(inputs)) out[k] = el.type === 'checkbox' ? el.checked : el.value; close(out); };
     const onKey = (e) => { if (e.key === 'Escape') { e.stopPropagation(); close(null); } };
     document.addEventListener('keydown', onKey, true);
     const body = fields.map((f) => {
       if (f.type === 'text') return h('p', { class: 'dim' }, f.text);
       let el;
+      if (f.type === 'check') {
+        el = h('input', { type: 'checkbox', checked: !!f.value, style: 'width:auto' });
+        inputs[f.key] = el;
+        return [h('label', { class: 'check' }, el, ' ', f.label), f.hint ? h('div', { class: 'hint' }, f.hint) : null];
+      }
       if (f.type === 'select') el = h('select', {}, f.options.map((o) => h('option', { value: o.value ?? o, selected: (o.value ?? o) === f.value }, o.label ?? o)));
       else el = h('input', { value: f.value ?? '', placeholder: f.placeholder || '', list: f.list ? 'dl-' + f.key : null, spellcheck: 'false' });
       el.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); submit(); } });
@@ -301,6 +306,12 @@ const CMD_CHIPS = [
   { label: 'claude --resume', value: 'claude --resume' },
   { label: 'shell', value: '' },
 ];
+const sq = (p) => "'" + p.replace(/'/g, "'\\''") + "'";
+const isClaude = (cmd) => /^\s*claude(\s|$)/.test(cmd || '');
+// workspace folders on `host` that Claude wouldn't already see from `cwd`
+function extraDirs(host, cwd) {
+  return workspace().filter((w) => w.host === host && !within(w.path, cwd) && !within(cwd, w.path)).map((w) => w.path);
+}
 async function newSession(host, cwd) {
   const loc = targetLoc();
   if (!host) host = activeTerm?.host || loc?.host || [...hosts.keys()][0];
@@ -311,8 +322,12 @@ async function newSession(host, cwd) {
     { key: 'cwd', label: 'Working directory — click folders to browse', type: 'dir', hostKey: 'host', value: cwd },
     { key: 'cmd', label: 'Command', value: 'claude', chips: CMD_CHIPS, hint: 'Empty = plain login shell. Runs in a login shell, so PATH/nvm from your rc files apply.' },
     { key: 'name', label: 'Name (optional)', value: '', placeholder: 'defaults to the folder name' },
+    { key: 'addDirs', type: 'check', value: true, label: 'Give Claude access to the other workspace folders on this host',
+      hint: 'Adds --add-dir for each workspace folder on the same host. Folders on other hosts can\'t be reached from this session.' },
   ], 'Start');
   if (!r) return;
+  const dirs = r.addDirs && isClaude(r.cmd) ? extraDirs(r.host, r.cwd) : [];
+  if (dirs.length) r.cmd = r.cmd.trim() + ' --add-dir ' + dirs.map(sq).join(' ');
   try {
     const t0 = toast(`Starting on ${r.host}…`);
     await server.call({ t: 'connect', host: r.host });
@@ -633,9 +648,28 @@ async function addFolder(host, path) {
     host = r.host; path = r.path;
   }
   path = path.replace(/(.)\/+$/, '$1');
-  if (!workspace().some((w) => w.host === host && w.path === path)) workspace().push({ host, path });
+  const isNew = !workspace().some((w) => w.host === host && w.path === path);
+  if (isNew) workspace().push({ host, path });
+  if (isNew) offerAddDir(host, path);
   expanded.add(rootKey({ host, path }));
   saveExpanded(); save(); renderTree();
+}
+function offerAddDir(host, path) {
+  const targets = [...terms.values()].filter((t) => t.host === host && t.state === 'live' && isClaude(t.meta.cmd) && !within(path, t.meta.cwd || ''));
+  if (!targets.length) return;
+  const el = toast(h('span', {},
+    `Tell ${targets.length} running Claude session${targets.length > 1 ? 's' : ''} on ${host} about ${basename(path)}? `,
+    h('button', { class: 'primary', style: 'margin-left:6px', onclick: () => {
+      el.remove();
+      for (const t of targets) sendAddDir(t, path);
+      toast('Sent /add-dir. Each session asks you to confirm (session only, or remember).');
+    } }, 'Add to Claude'),
+    h('button', { style: 'margin-left:4px', onclick: () => el.remove() }, 'No')), false, 20000);
+}
+function sendAddDir(t, path) {
+  // trailing space closes Claude's path autocomplete so Enter submits the command
+  t.input(enc.encode('/add-dir ' + path + ' '));
+  setTimeout(() => t.input(enc.encode('\r')), 400);
 }
 function removeFolder(root) {
   ui.workspace = workspace().filter((w) => !(w.host === root.host && w.path === root.path));
@@ -685,6 +719,7 @@ async function renderTree() {
         ['Upload files here…', () => pickFiles((fs) => uploadTo(w.host, w.path, fs))],
         ['Paste path into terminal', () => activeTerm && activeTerm.term.paste(shq(w.path) + ' ')],
         ['Copy path', () => navigator.clipboard.writeText(w.path)],
+        ['Add to Claude in the active session (/add-dir)', () => activeTerm && (activeTerm.host === w.host ? sendAddDir(activeTerm, w.path) : toast(`Active session is on ${activeTerm.host}, this folder is on ${w.host}`, true))],
         ['Refresh', () => renderTree()],
         '-', ['Remove folder from workspace', () => removeFolder(w)],
       ]) },
