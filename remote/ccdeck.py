@@ -29,6 +29,8 @@ import fcntl
 import json
 import os
 import pty
+import re
+import traceback
 import select
 import shutil
 import signal
@@ -46,7 +48,12 @@ VERSION = "0.1.0"
 BASE = os.environ.get("CCDECK_HOME") or os.path.expanduser("~/.ccdeck")
 SDIR = os.path.join(BASE, "s")
 UPLOADS = os.path.join(BASE, "uploads")
-RING_MAX = 4 * 1024 * 1024
+RING_MAX = int(os.environ.get("CCDECK_RING") or 4 * 1024 * 1024)
+INPUT_MAX = 64 * 1024 * 1024
+# DEC private modes that change how the *client* terminal encodes input. They are tracked and
+# re-sent after a replay, because once the ring wraps the original set sequences are gone.
+INPUT_MODES = {1, 9, 25, 1000, 1002, 1003, 1004, 1005, 1006, 1015, 2004}
+MODE_RE = re.compile(rb"\x1b\[\?([0-9;]+)([hl])|\x1b([=>])")
 CLIENT_OUT_MAX = 16 * 1024 * 1024
 
 
@@ -137,6 +144,28 @@ class Holder:
         self.cols = int(self.meta.get("cols") or 120)
         self.rows = int(self.meta.get("rows") or 36)
         self.nudge_at = None
+        self.inq = bytearray()
+        self.modes = {}
+        self.keypad = None
+        self.mode_tail = b""
+
+    def track_modes(self, data):
+        buf = self.mode_tail + data
+        for m in MODE_RE.finditer(buf):
+            if m.group(3):
+                self.keypad = m.group(3)
+                continue
+            on = m.group(2) == b"h"
+            for n in m.group(1).split(b";"):
+                if n.isdigit() and int(n) in INPUT_MODES:
+                    self.modes[int(n)] = on
+        self.mode_tail = buf[-24:]
+
+    def mode_state(self):
+        out = b"".join(b"\x1b[?%d%s" % (n, b"h" if on else b"l") for n, on in sorted(self.modes.items()))
+        if self.keypad:
+            out += b"\x1b" + self.keypad
+        return out
 
     def spawn(self):
         m = self.meta
@@ -194,6 +223,7 @@ class Holder:
             pass
 
     def on_output(self, data):
+        self.track_modes(data)
         self.ring += data
         if len(self.ring) > RING_MAX:
             del self.ring[: len(self.ring) - RING_MAX]
@@ -232,7 +262,7 @@ class Holder:
             "cmd": self.meta.get("cmd"), "exited": self.exited,
         }
         c["out"] += pack(b"H", json.dumps(hello).encode())
-        c["out"] += pack(b"D", bytes(self.ring))
+        c["out"] += pack(b"D", bytes(self.ring) + self.mode_state())
         c["out"] += pack(b"Z", b"")
         if self.exited:
             c["out"] += pack(b"E", json.dumps(self.exited).encode())
@@ -240,11 +270,9 @@ class Holder:
 
     def on_client_frame(self, s, t, payload):
         if t == b"D":
-            if self.fd is not None:
-                try:
-                    os.write(self.fd, payload)
-                except OSError:
-                    pass
+            # queued: the pty input buffer is small and non-blocking, big pastes need draining
+            if self.fd is not None and len(self.inq) < INPUT_MAX:
+                self.inq += payload
         elif t == b"R":
             try:
                 d = json.loads(payload.decode())
@@ -282,7 +310,21 @@ class Holder:
                 pass
         os._exit(0)
 
+    def log(self, msg):
+        try:
+            with open(os.path.join(SDIR, self.sid + ".log"), "a") as f:
+                f.write(time.strftime("%Y-%m-%d %H:%M:%S ") + msg + "\n")
+        except OSError:
+            pass
+
     def run(self):
+        try:
+            self._run()
+        except Exception:
+            self.log("fatal:\n" + traceback.format_exc())
+            raise
+
+    def _run(self):
         signal.signal(signal.SIGHUP, signal.SIG_IGN)
         signal.signal(signal.SIGPIPE, signal.SIG_IGN)
         signal.signal(signal.SIGTERM, lambda *a: self.kill_and_exit())
@@ -298,18 +340,32 @@ class Holder:
         os.umask(old)
         lsock.listen(16)
         lsock.setblocking(False)
+        errors = 0
         while True:
+            try:
+                self.step(lsock)
+                errors = 0
+            except Exception:
+                # never let a bug kill the session: log and carry on
+                errors += 1
+                self.log("loop error:\n" + traceback.format_exc())
+                time.sleep(min(1.0, 0.05 * errors))
+
+    def step(self, lsock):
+        if True:
             rl = [lsock] + list(self.clients.keys())
             if self.fd is not None:
                 rl.append(self.fd)
             wl = [s for s, c in self.clients.items() if c["out"]]
+            if self.inq and self.fd is not None:
+                wl.append(self.fd)
             timeout = None
             if self.nudge_at is not None:
                 timeout = max(0, self.nudge_at - time.time())
             try:
                 r, w, _ = select.select(rl, wl, [], timeout)
             except InterruptedError:
-                continue
+                return
             if self.nudge_at is not None and time.time() >= self.nudge_at:
                 self.nudge_at = None
                 if self.fd is not None:
@@ -352,6 +408,14 @@ class Holder:
                         del c["buf"][:5 + n]
                         self.on_client_frame(x, t, payload)
             for x in w:
+                if x == self.fd and self.fd is not None:
+                    try:
+                        n = os.write(self.fd, bytes(self.inq[:4096]))
+                        del self.inq[:n]
+                    except OSError as e:
+                        if e.errno not in (errno.EAGAIN, errno.EINTR):
+                            self.inq = bytearray()
+                    continue
                 c = self.clients.get(x)
                 if not c:
                     continue
@@ -479,7 +543,7 @@ def fs_read(path, max_bytes=8 * 1024 * 1024):
 
 
 def fs_write(path, text=None, b64=None, expect_mtime=None):
-    path = os.path.expanduser(path)
+    path = os.path.realpath(os.path.expanduser(path))  # write through symlinks
     if expect_mtime is not None and os.path.exists(path):
         cur = os.stat(path).st_mtime
         if abs(cur - float(expect_mtime)) > 0.0005:

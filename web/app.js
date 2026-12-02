@@ -181,6 +181,7 @@ async function listSessions(name) {
     for (const t of terms.values()) if (t.host === name) {
       const s = x.sessions.find((s) => s.id === t.id);
       if (s) t.updateMeta(s);
+      if (s && s.state === 'running' && t === activeTerm && t.state === 'dead') t.attach();
     }
   } catch {}
 }
@@ -390,7 +391,7 @@ class TermTab {
     try { this.fit.fit(); } catch {}
   }
   async attach() {
-    if (this.att) { byAtt.delete(this.att); }
+    if (this.att) { server.call({ t: 'detach', att: this.att }).catch(() => {}); byAtt.delete(this.att); }
     this.att = ++attSeq;
     byAtt.set(this.att, this);
     this.setState('connecting', 'connecting…');
@@ -493,7 +494,8 @@ function openTerm(host, id, meta, activate = true) {
       h('span', { class: 'host-tag' }, host),
       h('span', { class: 'x', title: 'Detach (session keeps running)', onclick: (e) => { e.stopPropagation(); t.close(); } }, '×'));
     $('#term-tabs').insertBefore(t.tab, $('#term-tabs .spacer'));
-    if (server.up) t.attach();
+    // background tabs attach lazily on first activation so they get their real size
+    // (a hidden xterm can't be measured, and attaching at 80x24 makes Claude redraw tiny)
   }
   if (activate) activateTerm(t);
   save();
@@ -506,7 +508,11 @@ function activateTerm(t) {
     x.tab.classList.toggle('active', x === t);
   }
   updateEmpty();
-  requestAnimationFrame(() => { t.doFit(); t.term.focus(); });
+  requestAnimationFrame(() => {
+    t.doFit();
+    t.term.focus();
+    if (server.up && (!t.att || t.state === 'dead')) t.attach();
+  });
   if (t.meta?.cwd && ui.followTerm !== false) setExplorer(t.host, t.meta.cwd, true);
   renderHosts();
   updateStatus();
@@ -841,7 +847,8 @@ function boot() {
       const fa = files.get(af) || [...files.values()][0];
       if (fa) activateFile(fa);
     } else {
-      for (const t of terms.values()) t.attach(); // server restarted: reattach everything
+      // server restarted: reattach the visible tab now, the rest when they're activated
+      if (activeTerm) activeTerm.attach();
     }
     for (const x of hosts.values()) if (x.state === 'up') listSessions(x.name);
   });
