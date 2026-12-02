@@ -1,0 +1,68 @@
+# ccdeck
+
+Persistent Claude Code sessions over SSH, with image paste, a file explorer and a Monaco editor.
+Sessions live on the host in their own process, so closing the window, restarting or updating
+ccdeck/VS Code, or dropping the SSH link never kills them.
+
+```
+browser app (xterm.js + Monaco)  ──ws──▶  local server (node, 127.0.0.1:7681, token)
+                                              │  system `ssh` (your ~/.ssh/config, agent, keys)
+                                              ▼
+                              host: python3 ~/.ccdeck/bin/ccdeck-<hash>.py mux   (dies with ssh, fine)
+                                              │ unix sockets
+                                              ▼
+                              holder process per session (setsid, detached) ── PTY ── claude
+```
+
+* **Holder** (`remote/ccdeck.py holder`): owns the PTY, always drains output into a 4 MB ring
+  buffer, serves any number of clients on `~/.ccdeck/s/<id>.sock`. It needs nothing else alive.
+* **Reattach** replays the ring buffer (terminal query replies are suppressed during replay) and
+  jiggles the PTY size so Claude repaints.
+* **Images**: Ctrl+V a screenshot, drag-drop a file, or use **Attach…**. The file is uploaded to
+  `~/.ccdeck/uploads/` on the host and its path is pasted, so Claude shows `[Image #1]`. Uploads older than 14 days are pruned.
+* **Shift+Enter** inserts a newline in Claude (sends ESC+CR).
+* Remote needs only `python3` (3.8+, stdlib). The script is copied on first connect, versioned
+  by hash, so old holders keep running after upgrades.
+
+## Install / run
+
+```
+cd ~/ccdeck && npm install
+./bin/ccdeck install      # systemd user service + ~/.local/bin/ccdeck + app-menu launcher
+ccdeck                    # opens the app window (Chrome --app)
+```
+
+Hosts: **＋ host** in the sidebar takes an alias from `~/.ssh/config` or `user@host`
+(stored in `~/.config/ccdeck/hosts.json`). Hosts must accept non-interactive key auth (BatchMode).
+
+## Keys
+
+| | |
+|---|---|
+| Ctrl+Shift+N | new session |
+| Alt+1..9 | switch terminal tab |
+| Ctrl+Shift+E | toggle editor pane |
+| Ctrl+S | save file (warns if Claude changed it on disk) |
+| Ctrl+C with selection / Ctrl+Shift+C | copy |
+| Ctrl+V | paste text, or image → upload + path |
+
+Closing a tab (×) only **detaches**. Kill a session from its right-click menu or the ✕ in the sidebar.
+
+## CLI (on any host)
+
+```
+python3 ~/.ccdeck/ccdeck.py ls              # list sessions
+python3 ~/.ccdeck/ccdeck.py attach <id>     # attach from a plain terminal, Ctrl-\ detaches
+python3 ~/.ccdeck/ccdeck.py rm <id>
+```
+
+## Limits
+
+* A host **reboot** ends its sessions (shown as `lost`). Use `claude --continue` to pick the conversation back up.
+* If a host sets `KillUserProcesses=yes` in logind, sessions die when SSH logs out. That's off by default on Ubuntu/Debian.
+* The editor is Monaco without language servers: syntax highlighting, search, multi-cursor; no go-to-definition.
+
+## Tests
+
+`test/persist.py` (holder survives mux death), `test/e2e.js` (survives server restart),
+`test/ssh_e2e.js` (survives SSH drop, auto-reconnect), `test/cdp.js` (headless UI driver).

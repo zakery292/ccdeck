@@ -1,0 +1,22 @@
+const WebSocket = require('ws'); const fs = require('fs'), os = require('os'); const { execSync } = require('child_process');
+const PORT = process.env.CCDECK_PORT; const TOKEN = fs.readFileSync(os.homedir() + '/.config/ccdeck/token', 'utf8').trim();
+const ws = new WebSocket(`ws://127.0.0.1:${PORT}/ws`, { headers: { Cookie: 'ccdeck=' + TOKEN, Origin: `http://127.0.0.1:${PORT}` } });
+let id = 0; const pend = new Map(); const out = []; const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+ws.on('message', (d, bin) => { if (bin) return out.push([String.fromCharCode(d[0]), d.subarray(5).toString()]); const m = JSON.parse(d);
+  if (m.t === 'host') console.log('  host event:', m.name, m.state, m.error || ''); if (m.t === 'res') { const p = pend.get(m.id); pend.delete(m.id); m.ok ? p[0](m.result) : p[1](new Error(m.error)); } });
+const call = (m) => new Promise((a, b) => { const i = ++id; pend.set(i, [a, b]); ws.send(JSON.stringify({ ...m, id: i })); });
+const H = process.env.TH || 'macmini';
+ws.on('open', async () => { try {
+  await call({ t: 'addHost', name: H, target: H }).catch((e) => console.log('addHost:', e.message));
+  let t0 = Date.now(); const st = await call({ t: 'connect', host: H }); console.log('connected in', Date.now() - t0, 'ms', JSON.stringify(st.info));
+  const s = await call({ t: 'rpc', host: H, op: 'new', args: { cwd: '~', cmd: 'echo PATHCHK $(command -v claude node python3 | tr "\\n" " "); i=0; while true; do i=$((i+1)); echo tick $i; sleep 0.5; done', name: 'ssh-e2e' } });
+  console.log('session', s.id, s.state);
+  await call({ t: 'attach', att: 1, host: H, session: s.id, cols: 100, rows: 30 }); await sleep(2000);
+  const txt = () => out.filter((f) => f[0] === 'D').map((f) => f[1]).join('');
+  console.log('PATHCHK line:', (txt().match(/PATHCHK[^\r\n]*/) || [''])[0]);
+  console.log('--- killing ssh transport ---'); for (const pid of execSync(`pgrep -f "^ssh .*ccdeck-.*mux"`).toString().trim().split("\n")) process.kill(+pid);
+  await sleep(6000); const kinds = out.map((f) => f[0]).join(''); console.log('frame kinds seq (C = drop, H = reattached):', kinds.replace(/D+/g, 'D'));
+  console.log('still ticking after reattach:', txt().slice(-30).replace(/\r\n/g, ' | '));
+  console.log('list', (await call({ t: 'rpc', host: H, op: 'list' })).map((x) => x.id + ':' + x.state));
+  await call({ t: 'rpc', host: H, op: 'remove', args: { id: s.id } }); console.log('removed test session');
+} catch (e) { console.log('ERR', e.message); } process.exit(0); });

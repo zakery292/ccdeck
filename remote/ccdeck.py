@@ -1,0 +1,721 @@
+#!/usr/bin/env python3
+"""ccdeck remote agent — persistent PTY sessions that outlive SSH, editors and clients.
+
+Single file, stdlib only, Python 3.8+ (macOS system python 3.9 included).
+
+  ccdeck.py mux              framed stdio multiplexer used by the ccdeck client (over ssh)
+  ccdeck.py holder <id>      (internal) one detached process per session, owns the PTY
+  ccdeck.py ls               list sessions (human readable)
+  ccdeck.py new [cwd] [cmd]  start a session (default cmd: claude)
+  ccdeck.py attach <id>      plain attach from a terminal (Ctrl-\\ to detach)
+  ccdeck.py rm <id>...       kill + remove sessions
+
+Each session is one fully-detached "holder" process (setsid + double fork, stdio on
+/dev/null). It owns the PTY, always drains it into a ring buffer, and serves clients on
+a unix socket. Nothing else needs to stay alive: ssh, the mux, the client and this file
+can all die / be upgraded and the session keeps running.
+
+Holder wire protocol (unix socket), PROTO=1, frames: type(1 byte) len(u32 BE) payload
+  holder -> client: H hello(json)  D output  Z replay-complete  E exited(json)
+  client -> holder: D input  R resize(json {cols,rows})  K kill
+Mux wire protocol (stdio): type(1) ch(u32) len(u32) payload
+  Q rpc request (ch = request id, json)   A rpc answer (json)
+  H D Z E R K   passthrough of holder frames for attachment channel ch
+  C             channel closed
+"""
+import base64
+import errno
+import fcntl
+import json
+import os
+import pty
+import select
+import shutil
+import signal
+import socket
+import stat
+import struct
+import sys
+import termios
+import threading
+import time
+
+PROTO = 1
+MUX_MAGIC = b"\x00CCDECK-MUX-1\x00"
+VERSION = "0.1.0"
+BASE = os.environ.get("CCDECK_HOME") or os.path.expanduser("~/.ccdeck")
+SDIR = os.path.join(BASE, "s")
+UPLOADS = os.path.join(BASE, "uploads")
+RING_MAX = 4 * 1024 * 1024
+CLIENT_OUT_MAX = 16 * 1024 * 1024
+
+
+def ensure_dirs():
+    for d in (BASE, SDIR, UPLOADS):
+        os.makedirs(d, exist_ok=True)
+    os.chmod(BASE, 0o700)
+
+
+def sock_path(sid):
+    return os.path.join(SDIR, sid + ".sock")
+
+
+def meta_path(sid):
+    return os.path.join(SDIR, sid + ".json")
+
+
+def read_meta(sid):
+    try:
+        with open(meta_path(sid)) as f:
+            return json.load(f)
+    except Exception:
+        return None
+
+
+def write_meta(sid, meta):
+    tmp = meta_path(sid) + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(meta, f)
+    os.replace(tmp, meta_path(sid))
+
+
+def pack(t, payload):
+    return t + struct.pack(">I", len(payload)) + payload
+
+
+def recv_exact(sock, n):
+    buf = b""
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            return None
+        buf += chunk
+    return buf
+
+
+def read_frame(sock):
+    hdr = recv_exact(sock, 5)
+    if hdr is None:
+        return None, None
+    t = hdr[:1]
+    (n,) = struct.unpack(">I", hdr[1:])
+    payload = recv_exact(sock, n) if n else b""
+    if payload is None:
+        return None, None
+    return t, payload
+
+
+def pid_alive(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError as e:
+        return e.errno == errno.EPERM
+
+
+def set_winsize(fd, cols, rows):
+    try:
+        fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+    except OSError:
+        pass
+
+
+def default_locale(env):
+    if not env.get("LANG") and not env.get("LC_ALL"):
+        env["LANG"] = "en_US.UTF-8" if sys.platform == "darwin" else "C.UTF-8"
+
+
+# ----------------------------------------------------------------------------- holder
+
+class Holder:
+    def __init__(self, sid):
+        self.sid = sid
+        self.meta = read_meta(sid)
+        self.ring = bytearray()
+        self.clients = {}  # sock -> {"out": bytearray, "buf": bytearray}
+        self.exited = None
+        self.cols = int(self.meta.get("cols") or 120)
+        self.rows = int(self.meta.get("rows") or 36)
+        self.nudge_at = None
+
+    def spawn(self):
+        m = self.meta
+        cwd = os.path.expanduser(m.get("cwd") or "~")
+        if not os.path.isdir(cwd):
+            cwd = os.path.expanduser("~")
+        shell = os.environ.get("SHELL") or "/bin/sh"
+        cmd = m.get("cmd") or ""
+        pid, fd = pty.fork()
+        if pid == 0:
+            try:
+                os.chdir(cwd)
+                env = dict(os.environ)
+                env["TERM"] = "xterm-256color"
+                env["COLORTERM"] = "truecolor"
+                env["CCDECK_SESSION"] = self.sid
+                env.pop("SSH_TTY", None)
+                for k in list(env):  # don't leak a parent Claude Code's markers into ours
+                    if k == "CLAUDECODE" or k.startswith("CLAUDE_CODE_"):
+                        env.pop(k, None)
+                default_locale(env)
+                if cmd:
+                    # login + interactive shell so nvm / ~/.local/bin / rc PATH tweaks apply
+                    argv = [shell, "-l", "-i", "-c", cmd]
+                else:
+                    argv = [shell, "-l"]
+                os.execvpe(argv[0], argv, env)
+            except Exception as e:
+                os.write(2, ("ccdeck: exec failed: %s\r\n" % e).encode())
+            os._exit(127)
+        self.pid = pid
+        self.fd = fd
+        set_winsize(fd, self.cols, self.rows)
+        fl = fcntl.fcntl(fd, fcntl.F_GETFL)
+        fcntl.fcntl(fd, fcntl.F_SETFL, fl | os.O_NONBLOCK)
+        m["child_pid"] = pid
+        m["holder_pid"] = os.getpid()
+        m["state"] = "running"
+        write_meta(self.sid, m)
+
+    def broadcast(self, frame):
+        dead = []
+        for s, c in self.clients.items():
+            c["out"] += frame
+            if len(c["out"]) > CLIENT_OUT_MAX:
+                dead.append(s)
+        for s in dead:
+            self.drop(s)
+
+    def drop(self, s):
+        self.clients.pop(s, None)
+        try:
+            s.close()
+        except OSError:
+            pass
+
+    def on_output(self, data):
+        self.ring += data
+        if len(self.ring) > RING_MAX:
+            del self.ring[: len(self.ring) - RING_MAX]
+        self.broadcast(pack(b"D", data))
+
+    def on_child_exit(self):
+        code = None
+        try:
+            _, status = os.waitpid(self.pid, 0)
+            if os.WIFEXITED(status):
+                code = os.WEXITSTATUS(status)
+            elif os.WIFSIGNALED(status):
+                code = 128 + os.WTERMSIG(status)
+        except ChildProcessError:
+            pass
+        self.exited = {"code": code, "at": time.time()}
+        try:
+            os.close(self.fd)
+        except OSError:
+            pass
+        self.fd = None
+        self.meta = read_meta(self.sid) or self.meta  # keep renames
+        self.meta["state"] = "exited"
+        self.meta["exit_code"] = code
+        self.meta["exited_at"] = self.exited["at"]
+        write_meta(self.sid, self.meta)
+        self.broadcast(pack(b"E", json.dumps(self.exited).encode()))
+
+    def accept(self, lsock):
+        s, _ = lsock.accept()
+        s.setblocking(False)
+        c = {"out": bytearray(), "buf": bytearray()}
+        hello = {
+            "proto": PROTO, "version": VERSION, "id": self.sid,
+            "name": self.meta.get("name"), "cwd": self.meta.get("cwd"),
+            "cmd": self.meta.get("cmd"), "exited": self.exited,
+        }
+        c["out"] += pack(b"H", json.dumps(hello).encode())
+        c["out"] += pack(b"D", bytes(self.ring))
+        c["out"] += pack(b"Z", b"")
+        if self.exited:
+            c["out"] += pack(b"E", json.dumps(self.exited).encode())
+        self.clients[s] = c
+
+    def on_client_frame(self, s, t, payload):
+        if t == b"D":
+            if self.fd is not None:
+                try:
+                    os.write(self.fd, payload)
+                except OSError:
+                    pass
+        elif t == b"R":
+            try:
+                d = json.loads(payload.decode())
+                cols, rows = max(2, int(d["cols"])), max(2, int(d["rows"]))
+            except Exception:
+                return
+            first = bool(d.get("attach"))
+            self.cols, self.rows = cols, rows
+            if self.fd is not None:
+                if first:
+                    # force a full redraw for the newly attached client: jiggle the size
+                    set_winsize(self.fd, max(2, cols - 1), rows)
+                    self.nudge_at = time.time() + 0.08
+                else:
+                    set_winsize(self.fd, cols, rows)
+            self.meta["cols"], self.meta["rows"] = cols, rows
+        elif t == b"K":
+            self.kill()
+
+    def kill(self):
+        if self.fd is not None and self.pid:
+            for sig in (signal.SIGHUP, signal.SIGTERM):
+                try:
+                    os.killpg(self.pid, sig)
+                except OSError:
+                    pass
+        else:
+            self.shutdown()
+
+    def shutdown(self):
+        for p in (sock_path(self.sid), meta_path(self.sid)):
+            try:
+                os.unlink(p)
+            except OSError:
+                pass
+        os._exit(0)
+
+    def run(self):
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
+        signal.signal(signal.SIGPIPE, signal.SIG_IGN)
+        signal.signal(signal.SIGTERM, lambda *a: self.kill_and_exit())
+        self.spawn()
+        sp = sock_path(self.sid)
+        try:
+            os.unlink(sp)
+        except OSError:
+            pass
+        lsock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        old = os.umask(0o077)
+        lsock.bind(sp)
+        os.umask(old)
+        lsock.listen(16)
+        lsock.setblocking(False)
+        while True:
+            rl = [lsock] + list(self.clients.keys())
+            if self.fd is not None:
+                rl.append(self.fd)
+            wl = [s for s, c in self.clients.items() if c["out"]]
+            timeout = None
+            if self.nudge_at is not None:
+                timeout = max(0, self.nudge_at - time.time())
+            try:
+                r, w, _ = select.select(rl, wl, [], timeout)
+            except InterruptedError:
+                continue
+            if self.nudge_at is not None and time.time() >= self.nudge_at:
+                self.nudge_at = None
+                if self.fd is not None:
+                    set_winsize(self.fd, self.cols, self.rows)
+            for x in r:
+                if x is lsock:
+                    try:
+                        self.accept(lsock)
+                    except OSError:
+                        pass
+                elif x == self.fd:
+                    try:
+                        data = os.read(self.fd, 65536)
+                    except OSError as e:
+                        if e.errno in (errno.EAGAIN, errno.EINTR):
+                            continue
+                        data = b""
+                    if data:
+                        self.on_output(data)
+                    else:
+                        self.on_child_exit()
+                elif x in self.clients:
+                    c = self.clients[x]
+                    try:
+                        data = x.recv(65536)
+                    except OSError as e:
+                        if e.errno in (errno.EAGAIN, errno.EINTR):
+                            continue
+                        data = b""
+                    if not data:
+                        self.drop(x)
+                        continue
+                    c["buf"] += data
+                    while len(c["buf"]) >= 5:
+                        (n,) = struct.unpack(">I", bytes(c["buf"][1:5]))
+                        if len(c["buf"]) < 5 + n:
+                            break
+                        t = bytes(c["buf"][:1])
+                        payload = bytes(c["buf"][5:5 + n])
+                        del c["buf"][:5 + n]
+                        self.on_client_frame(x, t, payload)
+            for x in w:
+                c = self.clients.get(x)
+                if not c:
+                    continue
+                try:
+                    n = x.send(c["out"])
+                    del c["out"][:n]
+                except OSError as e:
+                    if e.errno not in (errno.EAGAIN, errno.EINTR):
+                        self.drop(x)
+
+    def kill_and_exit(self):
+        self.kill()
+        self.shutdown()
+
+
+def daemonize_holder(sid):
+    """Start a fully detached holder; return once its socket is up.
+
+    Popen(start_new_session) avoids fork() in our (threaded) mux; the 'holder-bg'
+    stage then forks once more so the holder is reparented to init, in its own session,
+    with no inherited ssh stdio.
+    """
+    import subprocess
+    subprocess.Popen([sys.executable, os.path.abspath(__file__), "holder-bg", sid],
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL, close_fds=True, start_new_session=True,
+                     cwd="/").wait()
+    sp = sock_path(sid)
+    for _ in range(100):
+        if os.path.exists(sp):
+            return True
+        time.sleep(0.05)
+    return False
+
+
+# ----------------------------------------------------------------------------- sessions
+
+def new_id():
+    return base64.b32encode(os.urandom(5)).decode().lower()[:6]
+
+
+def list_sessions():
+    out = []
+    for fn in sorted(os.listdir(SDIR)):
+        if not fn.endswith(".json"):
+            continue
+        sid = fn[:-5]
+        m = read_meta(sid)
+        if not m:
+            continue
+        hp = m.get("holder_pid")
+        if hp and not pid_alive(hp):
+            m["state"] = "lost"  # holder gone (e.g. host rebooted)
+        m["id"] = sid
+        out.append(m)
+    out.sort(key=lambda m: m.get("created", 0))
+    return out
+
+
+def create_session(name=None, cwd=None, cmd=None, cols=120, rows=36):
+    ensure_dirs()
+    sid = new_id()
+    cwd = os.path.expanduser(cwd or "~")
+    meta = {
+        "id": sid, "name": name or os.path.basename(cwd.rstrip("/")) or "~",
+        "cwd": cwd, "cmd": cmd if cmd is not None else "claude",
+        "cols": cols, "rows": rows, "created": time.time(), "state": "starting",
+        "proto": PROTO,
+    }
+    write_meta(sid, meta)
+    if not daemonize_holder(sid):
+        raise RuntimeError("holder failed to start")
+    return read_meta(sid) or meta
+
+
+def remove_session(sid):
+    m = read_meta(sid)
+    if m and m.get("holder_pid") and pid_alive(m["holder_pid"]):
+        try:
+            os.kill(m["holder_pid"], signal.SIGTERM)
+        except OSError:
+            pass
+        time.sleep(0.2)
+    for p in (sock_path(sid), meta_path(sid)):
+        try:
+            os.unlink(p)
+        except OSError:
+            pass
+    return True
+
+
+# ----------------------------------------------------------------------------- files
+
+def fs_ls(path):
+    path = os.path.expanduser(path or "~")
+    items = []
+    for name in os.listdir(path):
+        p = os.path.join(path, name)
+        try:
+            st = os.lstat(p)
+            isdir = stat.S_ISDIR(st.st_mode)
+            if stat.S_ISLNK(st.st_mode):
+                try:
+                    isdir = os.path.isdir(p)
+                except OSError:
+                    pass
+            items.append({"name": name, "dir": isdir, "size": st.st_size, "mtime": st.st_mtime})
+        except OSError:
+            continue
+    items.sort(key=lambda i: (not i["dir"], i["name"].lower()))
+    return {"path": os.path.abspath(path), "items": items}
+
+
+def fs_read(path, max_bytes=8 * 1024 * 1024):
+    path = os.path.expanduser(path)
+    st = os.stat(path)
+    if st.st_size > max_bytes:
+        raise RuntimeError("file too large (%d bytes)" % st.st_size)
+    with open(path, "rb") as f:
+        data = f.read()
+    try:
+        return {"path": path, "text": data.decode("utf-8"), "mtime": st.st_mtime}
+    except UnicodeDecodeError:
+        return {"path": path, "binary": True, "size": st.st_size, "mtime": st.st_mtime}
+
+
+def fs_write(path, text=None, b64=None, expect_mtime=None):
+    path = os.path.expanduser(path)
+    if expect_mtime is not None and os.path.exists(path):
+        cur = os.stat(path).st_mtime
+        if abs(cur - float(expect_mtime)) > 0.0005:
+            return {"conflict": True, "mtime": cur}
+    data = base64.b64decode(b64) if b64 is not None else (text or "").encode("utf-8")
+    mode = None
+    if os.path.exists(path):
+        mode = stat.S_IMODE(os.stat(path).st_mode)
+    tmp = path + ".ccdeck-tmp"
+    with open(tmp, "wb") as f:
+        f.write(data)
+    if mode is not None:
+        os.chmod(tmp, mode)
+    os.replace(tmp, path)
+    return {"path": path, "mtime": os.stat(path).st_mtime}
+
+
+def upload(name, b64):
+    ensure_dirs()
+    safe = "".join(ch if ch.isalnum() or ch in "._-" else "_" for ch in (name or "file"))[-80:]
+    path = os.path.join(UPLOADS, time.strftime("%Y%m%d-%H%M%S-") + new_id() + "-" + safe)
+    with open(path, "wb") as f:
+        f.write(base64.b64decode(b64))
+    # prune uploads older than 14 days
+    cutoff = time.time() - 14 * 86400
+    for fn in os.listdir(UPLOADS):
+        p = os.path.join(UPLOADS, fn)
+        try:
+            if os.stat(p).st_mtime < cutoff:
+                os.unlink(p)
+        except OSError:
+            pass
+    return {"path": path}
+
+
+def rpc_dispatch(req, mux):
+    op = req.get("op")
+    a = req.get("args") or {}
+    if op == "hello":
+        return {"proto": PROTO, "version": VERSION, "home": os.path.expanduser("~"),
+                "host": socket.gethostname(), "platform": sys.platform}
+    if op == "list":
+        return list_sessions()
+    if op == "new":
+        return create_session(a.get("name"), a.get("cwd"), a.get("cmd"),
+                              int(a.get("cols") or 120), int(a.get("rows") or 36))
+    if op == "remove":
+        return remove_session(a["id"])
+    if op == "rename":
+        m = read_meta(a["id"])
+        if not m:
+            raise RuntimeError("no such session")
+        m["name"] = a["name"]
+        write_meta(a["id"], m)  # holder rewrites meta only on state change; fine
+        return True
+    if op == "attach":
+        return mux.attach(a["id"], int(a["ch"]))
+    if op == "detach":
+        mux.detach(int(a["ch"]))
+        return True
+    if op == "ls":
+        return fs_ls(a.get("path"))
+    if op == "read":
+        return fs_read(a["path"])
+    if op == "write":
+        return fs_write(a["path"], a.get("text"), a.get("b64"), a.get("expect_mtime"))
+    if op == "mkdir":
+        os.makedirs(os.path.expanduser(a["path"]), exist_ok=True)
+        return True
+    if op == "move":
+        os.rename(os.path.expanduser(a["src"]), os.path.expanduser(a["dst"]))
+        return True
+    if op == "delete":
+        p = os.path.expanduser(a["path"])
+        if os.path.isdir(p) and not os.path.islink(p):
+            shutil.rmtree(p)
+        else:
+            os.unlink(p)
+        return True
+    if op == "upload":
+        return upload(a.get("name"), a["b64"])
+    raise RuntimeError("unknown op %r" % op)
+
+
+# ----------------------------------------------------------------------------- mux
+
+class Mux:
+    def __init__(self):
+        self.out_lock = threading.Lock()
+        self.chans = {}  # ch -> socket
+        self.lock = threading.Lock()
+        self.stdout = sys.stdout.buffer
+        self.stdin = sys.stdin.buffer
+
+    def send(self, t, ch, payload):
+        frame = t + struct.pack(">II", ch, len(payload)) + payload
+        with self.out_lock:
+            self.stdout.write(frame)
+            self.stdout.flush()
+
+    def attach(self, sid, ch):
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            s.connect(sock_path(sid))
+        except OSError:
+            s.close()
+            raise RuntimeError("session %s is not running" % sid)
+        with self.lock:
+            old = self.chans.pop(ch, None)
+            self.chans[ch] = s
+        if old:
+            old.close()
+        threading.Thread(target=self.pump, args=(ch, s), daemon=True).start()
+        return True
+
+    def detach(self, ch):
+        with self.lock:
+            s = self.chans.pop(ch, None)
+        if s:
+            try:
+                s.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            s.close()
+
+    def pump(self, ch, s):
+        try:
+            while True:
+                t, payload = read_frame(s)
+                if t is None:
+                    break
+                self.send(t, ch, payload)
+        except OSError:
+            pass
+        with self.lock:
+            if self.chans.get(ch) is s:
+                del self.chans[ch]
+        self.send(b"C", ch, b"")
+
+    def rpc(self, rid, payload):
+        try:
+            req = json.loads(payload.decode())
+            res = {"ok": True, "result": rpc_dispatch(req, self)}
+        except Exception as e:
+            res = {"ok": False, "error": "%s: %s" % (type(e).__name__, e)}
+        self.send(b"A", rid, json.dumps(res).encode())
+
+    def run(self):
+        ensure_dirs()
+        signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+        # sync marker: lets the client skip anything a noisy shell rc printed first
+        with self.out_lock:
+            self.stdout.write(MUX_MAGIC)
+            self.stdout.flush()
+        while True:
+            hdr = self.stdin.read(9)
+            if not hdr or len(hdr) < 9:
+                break
+            t = hdr[:1]
+            ch, n = struct.unpack(">II", hdr[1:])
+            payload = self.stdin.read(n) if n else b""
+            if t == b"Q":
+                threading.Thread(target=self.rpc, args=(ch, payload), daemon=True).start()
+            elif t in (b"D", b"R", b"K"):
+                with self.lock:
+                    s = self.chans.get(ch)
+                if s:
+                    try:
+                        s.sendall(pack(t, payload))
+                    except OSError:
+                        pass
+        os._exit(0)
+
+
+# ----------------------------------------------------------------------------- cli
+
+def cli_attach(sid):
+    import tty
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.connect(sock_path(sid))
+    fd = sys.stdin.fileno()
+    old = termios.tcgetattr(fd)
+    rows, cols = shutil.get_terminal_size()[::-1]
+    s.sendall(pack(b"R", json.dumps({"cols": cols, "rows": rows, "attach": True}).encode()))
+    tty.setraw(fd)
+    try:
+        while True:
+            r, _, _ = select.select([s, fd], [], [])
+            if fd in r:
+                data = os.read(fd, 4096)
+                if b"\x1c" in data:  # Ctrl-\ detaches
+                    break
+                s.sendall(pack(b"D", data))
+            if s in r:
+                t, payload = read_frame(s)
+                if t is None:
+                    break
+                if t == b"D":
+                    os.write(1, payload)
+                elif t == b"E":
+                    os.write(1, b"\r\n[ccdeck: session exited]\r\n")
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, old)
+        print("\n[ccdeck: detached]")
+
+
+def main():
+    args = sys.argv[1:]
+    cmd = args[0] if args else "ls"
+    if cmd == "mux":
+        Mux().run()
+    elif cmd == "holder-bg":
+        if os.fork() == 0:
+            ensure_dirs()
+            Holder(args[1]).run()
+        os._exit(0)
+    elif cmd == "holder":
+        ensure_dirs()
+        Holder(args[1]).run()
+    elif cmd == "ls":
+        ensure_dirs()
+        for m in list_sessions():
+            print("%-8s %-8s %-24s %s" % (m["id"], m.get("state"), m.get("name"), m.get("cwd")))
+    elif cmd == "new":
+        print(json.dumps(create_session(cwd=args[1] if len(args) > 1 else None,
+                                        cmd=args[2] if len(args) > 2 else None)))
+    elif cmd == "attach":
+        cli_attach(args[1])
+    elif cmd == "rm":
+        for sid in args[1:]:
+            remove_session(sid)
+    elif cmd == "version":
+        print(VERSION, PROTO)
+    else:
+        print(__doc__)
+
+
+if __name__ == "__main__":
+    main()

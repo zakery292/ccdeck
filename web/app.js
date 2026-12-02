@@ -1,0 +1,850 @@
+'use strict';
+// ccdeck browser UI. The page is disposable: all sessions live in holder processes on the hosts.
+
+const $ = (s, el = document) => el.querySelector(s);
+function h(tag, attrs = {}, ...kids) {
+  const el = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (v == null || v === false) continue;
+    if (k.startsWith('on')) el.addEventListener(k.slice(2), v);
+    else if (k === 'class') el.className = v;
+    else if (k === 'style') el.style.cssText = v;
+    else el.setAttribute(k, v === true ? '' : v);
+  }
+  for (const k of kids.flat()) if (k != null && k !== false) el.append(k.nodeType ? k : document.createTextNode(k));
+  return el;
+}
+const enc = new TextEncoder();
+const dec = new TextDecoder();
+const basename = (p) => p.replace(/\/+$/, '').split('/').pop() || '/';
+const dirname = (p) => { const s = p.replace(/\/+$/, ''); const i = s.lastIndexOf('/'); return i <= 0 ? '/' : s.slice(0, i); };
+const joinp = (a, b) => (a.endsWith('/') ? a : a + '/') + b;
+const shq = (p) => (/^[\w@%+=:,./~-]+$/.test(p) ? p : p.replace(/([^\w@%+=:,./~-])/g, '\\$1'));
+
+// ------------------------------------------------------------------------- persisted UI state
+const STORE_KEY = 'ccdeck.ui.v1';
+const ui = Object.assign({
+  terms: [], activeTerm: null, files: [], activeFile: null,
+  explorer: { host: 'local', path: '' }, editorW: 50, sideW: 280, sessionsH: 45, collapsed: {},
+}, JSON.parse(localStorage.getItem(STORE_KEY) || '{}'));
+let saveTimer;
+function save() {
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(() => {
+    ui.terms = [...terms.values()].map((t) => ({ host: t.host, id: t.id }));
+    ui.activeTerm = activeTerm ? activeTerm.key : null;
+    ui.files = [...files.values()].map((f) => ({ host: f.host, path: f.path }));
+    ui.activeFile = activeFile ? activeFile.key : null;
+    localStorage.setItem(STORE_KEY, JSON.stringify(ui));
+  }, 200);
+}
+
+// ------------------------------------------------------------------------- toasts / modals / menus
+function toast(msg, bad = false, ms = 4000) {
+  const el = h('div', { class: 'toast' + (bad ? ' bad' : '') }, msg);
+  $('#toasts').append(el);
+  setTimeout(() => el.remove(), ms);
+  return el;
+}
+function modal(title, fields, okLabel = 'OK') {
+  return new Promise((resolve) => {
+    const root = $('#modal-root');
+    const inputs = {};
+    const close = (v) => { root.innerHTML = ''; document.removeEventListener('keydown', onKey, true); resolve(v); };
+    const submit = () => { const out = {}; for (const [k, el] of Object.entries(inputs)) out[k] = el.value; close(out); };
+    const onKey = (e) => { if (e.key === 'Escape') { e.stopPropagation(); close(null); } };
+    document.addEventListener('keydown', onKey, true);
+    const body = fields.map((f) => {
+      if (f.type === 'text') return h('p', { class: 'dim' }, f.text);
+      let el;
+      if (f.type === 'select') el = h('select', {}, f.options.map((o) => h('option', { value: o.value ?? o, selected: (o.value ?? o) === f.value }, o.label ?? o)));
+      else el = h('input', { value: f.value ?? '', placeholder: f.placeholder || '', list: f.list ? 'dl-' + f.key : null, spellcheck: 'false' });
+      el.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); submit(); } });
+      inputs[f.key] = el;
+      const extra = [];
+      if (f.list) extra.push(h('datalist', { id: 'dl-' + f.key }, f.list.map((v) => h('option', { value: v }))));
+      if (f.chips) extra.push(h('div', { class: 'chips', style: 'margin-top:4px' }, f.chips.map((c) =>
+        h('button', { type: 'button', onclick: () => { el.value = c.value; el.focus(); } }, c.label)))) ;
+      return [h('label', {}, f.label), el, ...extra, f.hint ? h('div', { class: 'hint' }, f.hint) : null];
+    });
+    root.append(h('div', { class: 'modal', onclick: (e) => e.stopPropagation() },
+      h('h3', {}, title), ...body.flat(),
+      h('div', { class: 'row' },
+        h('button', { onclick: () => close(null) }, 'Cancel'),
+        h('button', { class: 'primary', onclick: submit }, okLabel))));
+    root.onclick = () => close(null);
+    const first = Object.values(inputs)[0];
+    if (first) setTimeout(() => { first.focus(); first.select && first.select(); }, 0);
+  });
+}
+const confirmBox = async (msg, ok = 'Yes') => (await modal(msg, [], ok)) !== null;
+function ctxmenu(e, items) {
+  e.preventDefault();
+  const m = $('#ctxmenu');
+  m.innerHTML = '';
+  for (const it of items) m.append(it === '-' ? h('hr') : h('div', { onclick: () => { m.hidden = true; it[1](); } }, it[0]));
+  m.hidden = false;
+  m.style.left = Math.min(e.clientX, innerWidth - 200) + 'px';
+  m.style.top = Math.min(e.clientY, innerHeight - m.offsetHeight - 10) + 'px';
+}
+document.addEventListener('click', () => { $('#ctxmenu').hidden = true; });
+
+// ------------------------------------------------------------------------- server connection
+const server = {
+  ws: null, seq: 0, pending: new Map(), up: false, backoff: 500, onOpen: [],
+  connect() {
+    const ws = new WebSocket(`ws://${location.host}/ws`);
+    ws.binaryType = 'arraybuffer';
+    this.ws = ws;
+    ws.onopen = () => {
+      this.up = true; this.backoff = 500;
+      setConn(true);
+      for (const f of this.onOpen) f();
+    };
+    ws.onclose = () => {
+      const wasUp = this.up;
+      this.up = false;
+      setConn(false);
+      for (const [, p] of this.pending) p.reject(new Error('server connection lost'));
+      this.pending.clear();
+      for (const t of terms.values()) t.onServerLost(wasUp);
+      setTimeout(() => this.connect(), this.backoff);
+      this.backoff = Math.min(this.backoff * 2, 5000);
+    };
+    ws.onmessage = (ev) => {
+      if (typeof ev.data !== 'string') return onFrame(new Uint8Array(ev.data));
+      const m = JSON.parse(ev.data);
+      if (m.t === 'res') {
+        const p = this.pending.get(m.id);
+        if (p) { this.pending.delete(m.id); m.ok ? p.resolve(m.result) : p.reject(new Error(m.error)); }
+      } else if (m.t === 'host') onHostStatus(m);
+      else if (m.t === 'hostsChanged') refreshHosts();
+    };
+  },
+  call(msg) {
+    return new Promise((resolve, reject) => {
+      if (!this.up) return reject(new Error('not connected to ccdeck server'));
+      const id = ++this.seq;
+      this.pending.set(id, { resolve, reject });
+      this.ws.send(JSON.stringify({ ...msg, id }));
+    });
+  },
+  rpc(host, op, args) { return this.call({ t: 'rpc', host, op, args }); },
+  frame(t, att, payload) {
+    if (!this.up) return;
+    const buf = new Uint8Array(5 + payload.length);
+    buf[0] = t.charCodeAt(0);
+    new DataView(buf.buffer).setUint32(1, att);
+    buf.set(payload, 5);
+    this.ws.send(buf);
+  },
+};
+function setConn(ok) {
+  const el = $('#st-conn');
+  el.className = ok ? 'ok' : 'bad';
+  el.title = ok ? 'connected to local ccdeck server' : 'local ccdeck server unreachable — retrying';
+  if (!ok) $('#st-msg').textContent = 'ccdeck server unreachable — retrying… (your sessions are safe on their hosts)';
+  else $('#st-msg').textContent = '';
+}
+
+// ------------------------------------------------------------------------- hosts & sessions sidebar
+const hosts = new Map(); // name -> {name, target, state, error, info, sessions: []}
+let sshHosts = [];
+
+async function refreshHosts() {
+  const r = await server.call({ t: 'hosts' });
+  sshHosts = r.sshHosts;
+  const names = new Set(r.hosts.map((x) => x.name));
+  for (const k of [...hosts.keys()]) if (!names.has(k)) hosts.delete(k);
+  for (const x of r.hosts) hosts.set(x.name, Object.assign(hosts.get(x.name) || { sessions: [] }, x));
+  // connect hosts we have open things on, plus any that aren't collapsed
+  for (const x of hosts.values()) if (!ui.collapsed[x.name] && x.state === 'idle') connectHost(x.name);
+  renderHosts();
+  renderExplorerHosts();
+}
+function connectHost(name) {
+  return server.call({ t: 'connect', host: name }).then(() => listSessions(name)).catch(() => {});
+}
+function onHostStatus(m) {
+  const x = hosts.get(m.name);
+  if (!x) return;
+  Object.assign(x, m);
+  if (m.state === 'up') listSessions(m.name);
+  renderHosts();
+}
+async function listSessions(name) {
+  const x = hosts.get(name);
+  if (!x || x.state !== 'up') return;
+  try {
+    x.sessions = await server.rpc(name, 'list');
+    renderHosts();
+    for (const t of terms.values()) if (t.host === name) {
+      const s = x.sessions.find((s) => s.id === t.id);
+      if (s) t.updateMeta(s);
+    }
+  } catch {}
+}
+setInterval(() => { for (const x of hosts.values()) if (x.state === 'up') listSessions(x.name); }, 3000);
+
+function renderHosts() {
+  const root = $('#hosts');
+  root.innerHTML = '';
+  for (const x of hosts.values()) {
+    const collapsed = !!ui.collapsed[x.name];
+    root.append(h('div', { class: 'host' },
+      h('div', { class: 'host-head', onclick: () => { ui.collapsed[x.name] = !collapsed; save(); if (collapsed) connectHost(x.name); renderHosts(); },
+        oncontextmenu: (e) => ctxmenu(e, [
+          ['New session…', () => newSession(x.name)],
+          ['Reconnect', () => server.call({ t: 'disconnectHost', host: x.name }).then(() => connectHost(x.name))],
+          ['Browse files here', () => setExplorer(x.name, x.info?.home || '~')],
+          '-', ['Remove host from list', async () => { if (await confirmBox(`Remove ${x.name} from the list? (sessions on it keep running)`, 'Remove')) server.call({ t: 'removeHost', name: x.name }); }],
+        ]) },
+        h('span', { class: 'tw dim' }, collapsed ? '▸' : '▾'),
+        h('span', { class: 'dot ' + x.state, title: x.state }),
+        h('span', { class: 'name' }, x.name, ' ', x.target !== x.name ? h('span', { class: 'tgt' }, x.target) : null),
+        h('span', { class: 'btns' }, h('button', { title: 'New session', onclick: (e) => { e.stopPropagation(); newSession(x.name); } }, '＋'))),
+      x.state === 'down' && x.error ? h('div', { class: 'err' }, x.error) : null,
+      collapsed ? null : [
+        ...x.sessions.map((s) => {
+          const key = x.name + '/' + s.id;
+          const t = terms.get(key);
+          return h('div', {
+            class: 'sess' + (t ? ' open' : '') + (activeTerm && activeTerm.key === key ? ' active' : ''),
+            title: `${s.cmd || 'shell'}\n${s.cwd}\nid ${s.id} · ${s.state}${s.exit_code != null ? ' (exit ' + s.exit_code + ')' : ''}`,
+            onclick: () => openTerm(x.name, s.id, s),
+            oncontextmenu: (e) => ctxmenu(e, sessMenu(x.name, s)),
+          },
+            h('span', { class: 'dot ' + s.state }),
+            h('span', { class: 'name' }, s.name || s.id),
+            h('span', { class: 'cmd' }, s.cmd || 'shell'),
+            h('span', { class: 'btns' },
+              h('button', { title: 'Rename', onclick: (e) => { e.stopPropagation(); renameSession(x.name, s); } }, '✎'),
+              h('button', { title: s.state === 'running' ? 'Kill session' : 'Remove', onclick: (e) => { e.stopPropagation(); killSession(x.name, s); } }, '✕')));
+        }),
+        x.state === 'up' ? h('div', { class: 'newsess', onclick: () => newSession(x.name) }, '＋ new session') : null,
+      ]));
+  }
+}
+function sessMenu(host, s) {
+  return [
+    ['Open', () => openTerm(host, s.id, s)],
+    ['Rename…', () => renameSession(host, s)],
+    ['Browse cwd', () => setExplorer(host, s.cwd)],
+    ['New session here…', () => newSession(host, s.cwd)],
+    '-', [s.state === 'running' ? 'Kill session' : 'Remove', () => killSession(host, s)],
+  ];
+}
+async function renameSession(host, s) {
+  const r = await modal('Rename session', [{ key: 'name', label: 'Name', value: s.name }], 'Rename');
+  if (!r) return;
+  await server.rpc(host, 'rename', { id: s.id, name: r.name }).catch((e) => toast(e.message, true));
+  listSessions(host);
+}
+async function killSession(host, s) {
+  if (s.state === 'running' && !(await confirmBox(`Kill "${s.name}" on ${host}? The process will be terminated.`, 'Kill'))) return;
+  const t = terms.get(host + '/' + s.id);
+  if (t) t.close(false);
+  await server.rpc(host, 'remove', { id: s.id }).catch((e) => toast(e.message, true));
+  listSessions(host);
+}
+
+const CMD_CHIPS = [
+  { label: 'claude', value: 'claude' },
+  { label: 'claude --continue', value: 'claude --continue' },
+  { label: 'claude --resume', value: 'claude --resume' },
+  { label: 'shell', value: '' },
+];
+async function newSession(host, cwd) {
+  if (!host) host = activeTerm?.host || ui.explorer.host || [...hosts.keys()][0];
+  const x = hosts.get(host);
+  if (!cwd) cwd = (ui.explorer.host === host && ui.explorer.path) || activeTerm?.meta?.cwd || x?.info?.home || '~';
+  const r = await modal('New session', [
+    { key: 'host', label: 'Host', type: 'select', value: host, options: [...hosts.keys()] },
+    { key: 'cwd', label: 'Working directory', value: cwd },
+    { key: 'cmd', label: 'Command', value: 'claude', chips: CMD_CHIPS, hint: 'Empty = plain login shell. Runs in a login shell, so PATH/nvm from your rc files apply.' },
+    { key: 'name', label: 'Name (optional)', value: '', placeholder: basename(cwd) },
+  ], 'Start');
+  if (!r) return;
+  try {
+    const t0 = toast(`Starting on ${r.host}…`);
+    await server.call({ t: 'connect', host: r.host });
+    const s = await server.rpc(r.host, 'new', { cwd: r.cwd, cmd: r.cmd, name: r.name || null, cols: 120, rows: 36 });
+    t0.remove();
+    await listSessions(r.host);
+    openTerm(r.host, s.id, s);
+  } catch (e) { toast('New session failed: ' + e.message, true, 8000); }
+}
+async function addHost() {
+  const r = await modal('Add host', [
+    { key: 'target', label: 'SSH target (alias from ~/.ssh/config, or user@host)', list: sshHosts, value: '' },
+    { key: 'name', label: 'Display name (optional)', value: '' },
+    { type: 'text', text: 'Uses your system ssh (keys/agent/config). ccdeck installs a small Python script into ~/.ccdeck on first connect; python3 must exist on the host.' },
+  ], 'Add');
+  if (!r || !r.target) return;
+  try { await server.call({ t: 'addHost', name: r.name || r.target, target: r.target }); }
+  catch (e) { toast(e.message, true); }
+}
+
+// ------------------------------------------------------------------------- terminals
+const terms = new Map(); // key -> TermTab
+const byAtt = new Map(); // att -> TermTab
+let attSeq = 0;
+let activeTerm = null;
+
+const XTERM_THEME = {
+  background: '#141517', foreground: '#d4d6da', cursor: '#d97757', selectionBackground: '#3a4150',
+  black: '#1e1f22', red: '#e06c6c', green: '#5fb878', yellow: '#d9a957', blue: '#6aa2e0', magenta: '#c678dd', cyan: '#56b6c2', white: '#d4d6da',
+  brightBlack: '#5c6370', brightRed: '#ff7b7b', brightGreen: '#7fd99a', brightYellow: '#f0c674', brightBlue: '#8ab8f0', brightMagenta: '#d7a0f0', brightCyan: '#7fd0da', brightWhite: '#ffffff',
+};
+
+class TermTab {
+  constructor(host, id, meta) {
+    this.host = host; this.id = id; this.key = host + '/' + id;
+    this.meta = meta || { name: id };
+    this.att = 0; this.replaying = false; this.state = 'connecting';
+    this.el = h('div', { class: 'term-wrap' });
+    this.banner = h('div', { class: 'term-banner', hidden: true });
+    this.el.append(this.banner);
+    $('#terms').append(this.el);
+    const term = this.term = new Terminal({
+      fontFamily: getComputedStyle(document.body).getPropertyValue('--mono'), fontSize: 13, lineHeight: 1.1,
+      scrollback: 20000, theme: XTERM_THEME, allowProposedApi: true, cursorBlink: true, macOptionIsMeta: true,
+    });
+    this.fit = new FitAddon.FitAddon();
+    term.loadAddon(this.fit);
+    term.loadAddon(new WebLinksAddon.WebLinksAddon((e, uri) => window.open(uri, '_blank')));
+    const uni = new Unicode11Addon.Unicode11Addon();
+    term.loadAddon(uni);
+    term.unicode.activeVersion = '11';
+    term.open(this.el);
+    term.onData((d) => this.input(enc.encode(d)));
+    term.onBinary((d) => this.input(Uint8Array.from(d, (c) => c.charCodeAt(0))));
+    term.onResize(({ cols, rows }) => this.att && server.frame('R', this.att, enc.encode(JSON.stringify({ cols, rows }))));
+    term.attachCustomKeyEventHandler((e) => this.onKey(e));
+    // image/file paste + drop -> upload to host, paste remote path
+    this.el.addEventListener('paste', (e) => this.onPaste(e), true);
+    this.el.addEventListener('dragover', (e) => { e.preventDefault(); this.el.classList.add('dragover'); });
+    this.el.addEventListener('dragleave', () => this.el.classList.remove('dragover'));
+    this.el.addEventListener('drop', (e) => this.onDrop(e));
+    this.ro = new ResizeObserver(() => this.doFit());
+    this.ro.observe(this.el);
+    this.tab = null;
+  }
+  input(bytes) {
+    if (this.replaying || !this.att) return; // drop terminal query replies generated by replayed output
+    server.frame('D', this.att, bytes);
+  }
+  onKey(e) {
+    if (e.type !== 'keydown') return true;
+    if (e.key === 'Enter' && e.shiftKey && !e.ctrlKey && !e.altKey) { this.input(enc.encode('\x1b\r')); e.preventDefault(); return false; }
+    const k = e.key.toLowerCase();
+    if ((e.ctrlKey || e.metaKey) && k === 'v') return false; // let the browser fire a paste event (handles images)
+    if ((e.ctrlKey || e.metaKey) && k === 'c' && (e.shiftKey || this.term.hasSelection())) {
+      if (this.term.hasSelection()) { navigator.clipboard.writeText(this.term.getSelection()); this.term.clearSelection(); }
+      e.preventDefault();
+      return false;
+    }
+    if (e.ctrlKey && e.shiftKey && (k === 'n' || k === 'w')) return false; // app shortcuts
+    if (e.altKey && /^[1-9]$/.test(e.key)) return false;
+    return true;
+  }
+  async onPaste(e) {
+    const files = [...(e.clipboardData?.files || [])];
+    if (!files.length) return; // plain text: xterm handles it (bracketed paste)
+    e.preventDefault(); e.stopPropagation();
+    this.sendFiles(files);
+  }
+  async onDrop(e) {
+    e.preventDefault();
+    this.el.classList.remove('dragover');
+    const p = e.dataTransfer.getData('application/x-ccdeck-path');
+    if (p) {
+      const [host, path] = JSON.parse(p);
+      if (host === this.host) this.term.paste(shq(path) + ' ');
+      else toast(`That file is on ${host}, this session is on ${this.host}`, true);
+      this.term.focus();
+      return;
+    }
+    const files = [...e.dataTransfer.files];
+    if (files.length) this.sendFiles(files);
+  }
+  async sendFiles(files) {
+    const tt = toast(`Uploading ${files.length} file(s) to ${this.host}…`, false, 60000);
+    try {
+      const paths = [];
+      for (const f of files) {
+        if (f.size > 50 * 1024 * 1024) { toast(`${f.name} is over 50MB, skipped`, true); continue; }
+        const b64 = await fileB64(f);
+        let name = f.name || 'pasted.png';
+        if (name === 'image.png' || !f.name) name = 'paste.' + ((f.type.split('/')[1] || 'png').replace('jpeg', 'jpg'));
+        const r = await server.rpc(this.host, 'upload', { name, b64 });
+        paths.push(r.path);
+      }
+      if (paths.length) this.term.paste(paths.map(shq).join(' ') + ' ');
+      this.term.focus();
+    } catch (err) { toast('Upload failed: ' + err.message, true); }
+    tt.remove();
+  }
+  doFit() {
+    if (!this.el.classList.contains('active') || !this.el.offsetWidth) return;
+    try { this.fit.fit(); } catch {}
+  }
+  async attach() {
+    if (this.att) { byAtt.delete(this.att); }
+    this.att = ++attSeq;
+    byAtt.set(this.att, this);
+    this.setState('connecting', 'connecting…');
+    this.doFit();
+    try {
+      await server.call({ t: 'attach', att: this.att, host: this.host, session: this.id, cols: this.term.cols, rows: this.term.rows });
+    } catch (e) {
+      this.setState('dead', e.message);
+    }
+  }
+  onFrame(t, payload) {
+    switch (t) {
+      case 'H': {
+        const hello = JSON.parse(dec.decode(payload));
+        this.term.reset();
+        this.replaying = true;
+        this.setState(hello.exited ? 'exited' : 'live');
+        break;
+      }
+      case 'D': this.term.write(payload); break;
+      case 'Z':
+        this.term.write('', () => {
+          this.replaying = false;
+          if (this.state === 'live') this.setState('live');
+          // the holder jiggles the pty size so the app repaints; make sure our size is current
+          server.frame('R', this.att, enc.encode(JSON.stringify({ cols: this.term.cols, rows: this.term.rows })));
+        });
+        break;
+      case 'E': {
+        const ex = JSON.parse(dec.decode(payload));
+        this.setState('exited', `process exited${ex.code != null ? ' (code ' + ex.code + ')' : ''} — output kept; ✕ to remove`);
+        listSessions(this.host);
+        break;
+      }
+      case 'C': {
+        const why = dec.decode(payload);
+        if (why === 'transport') this.setState('reconnecting', `connection to ${this.host} lost — reconnecting… (session is still running there)`);
+        else if (this.state !== 'exited') this.setState('dead', why === 'gone' ? 'session no longer exists on host' : 'detached');
+        break;
+      }
+    }
+  }
+  onServerLost(wasUp) {
+    if (this.att) byAtt.delete(this.att);
+    this.att = 0;
+    if (wasUp) this.setState('reconnecting', 'ccdeck server restarting — will reattach…');
+  }
+  updateMeta(s) {
+    this.meta = s;
+    if (this.tab) $('.label', this.tab).textContent = s.name || s.id;
+    if (s.state === 'lost' && this.state !== 'dead') this.setState('dead', 'holder process is gone (host rebooted?)');
+  }
+  setState(state, msg) {
+    this.state = state;
+    this.banner.hidden = !msg || state === 'live';
+    this.banner.textContent = msg || '';
+    this.banner.className = 'term-banner' + (state === 'dead' ? ' bad' : state === 'reconnecting' || state === 'connecting' ? ' warn' : '');
+    if (this.tab) $('.dot', this.tab).className = 'dot ' + ({ live: 'running', exited: 'exited', dead: 'lost' }[state] || 'connecting');
+    if (activeTerm === this) updateStatus();
+  }
+  close(kill = false) {
+    if (this.att) { server.call({ t: 'detach', att: this.att }).catch(() => {}); byAtt.delete(this.att); }
+    this.ro.disconnect();
+    this.term.dispose();
+    this.el.remove();
+    this.tab?.remove();
+    terms.delete(this.key);
+    if (activeTerm === this) { activeTerm = null; const n = [...terms.values()].pop(); n ? activateTerm(n) : updateEmpty(); }
+    renderHosts();
+    save();
+  }
+}
+
+function onFrame(buf) {
+  const t = String.fromCharCode(buf[0]);
+  const att = new DataView(buf.buffer, buf.byteOffset).getUint32(1);
+  const tt = byAtt.get(att);
+  if (tt) tt.onFrame(t, buf.subarray(5));
+}
+
+function openTerm(host, id, meta, activate = true) {
+  const key = host + '/' + id;
+  let t = terms.get(key);
+  if (!t) {
+    t = new TermTab(host, id, meta);
+    terms.set(key, t);
+    t.tab = h('div', { class: 'tab', title: `${host} · ${meta?.cwd || ''}`,
+      onclick: () => activateTerm(t),
+      onauxclick: (e) => { if (e.button === 1) t.close(); },
+      oncontextmenu: (e) => ctxmenu(e, [
+        ['Detach (keep running)', () => t.close()],
+        ['Rename…', () => renameSession(host, t.meta)],
+        ['Send image/file…', () => pickFiles((fs) => t.sendFiles(fs))],
+        ['Browse cwd', () => setExplorer(host, t.meta.cwd)],
+        ['Reattach', () => t.attach()],
+        '-', ['Kill session', () => killSession(host, t.meta)],
+      ]) },
+      h('span', { class: 'dot connecting' }),
+      h('span', { class: 'label' }, meta?.name || id),
+      h('span', { class: 'host-tag' }, host),
+      h('span', { class: 'x', title: 'Detach (session keeps running)', onclick: (e) => { e.stopPropagation(); t.close(); } }, '×'));
+    $('#term-tabs').insertBefore(t.tab, $('#term-tabs .spacer'));
+    if (server.up) t.attach();
+  }
+  if (activate) activateTerm(t);
+  save();
+  return t;
+}
+function activateTerm(t) {
+  activeTerm = t;
+  for (const x of terms.values()) {
+    x.el.classList.toggle('active', x === t);
+    x.tab.classList.toggle('active', x === t);
+  }
+  updateEmpty();
+  requestAnimationFrame(() => { t.doFit(); t.term.focus(); });
+  if (t.meta?.cwd && ui.followTerm !== false) setExplorer(t.host, t.meta.cwd, true);
+  renderHosts();
+  updateStatus();
+  save();
+}
+function updateEmpty() { $('#term-empty').hidden = terms.size > 0; }
+function updateStatus() {
+  const t = activeTerm;
+  $('#st-right').textContent = t ? `${t.host} · ${t.meta.name || t.id} · ${t.id} · ${t.state}` : '';
+}
+function pickFiles(cb) {
+  const inp = $('#file-pick');
+  inp.value = '';
+  inp.onchange = () => cb([...inp.files]);
+  inp.click();
+}
+function fileB64(f) {
+  return new Promise((res, rej) => {
+    const r = new FileReader();
+    r.onload = () => res(String(r.result).split(',')[1] || '');
+    r.onerror = () => rej(r.error);
+    r.readAsDataURL(f);
+  });
+}
+
+// ------------------------------------------------------------------------- explorer
+const expanded = new Set(JSON.parse(localStorage.getItem('ccdeck.expanded') || '[]'));
+let selectedNode = null;
+function saveExpanded() { localStorage.setItem('ccdeck.expanded', JSON.stringify([...expanded].slice(-500))); }
+
+function renderExplorerHosts() {
+  const sel = $('#explorer-host');
+  sel.innerHTML = '';
+  for (const n of hosts.keys()) sel.append(h('option', { value: n, selected: n === ui.explorer.host }, n));
+}
+async function setExplorer(host, path, soft = false) {
+  if (soft && ui.explorer.host === host && ui.explorer.path === path) return;
+  ui.explorer = { host, path };
+  $('#explorer-host').value = host;
+  $('#explorer-path').value = path;
+  save();
+  renderTree();
+}
+async function renderTree() {
+  const { host, path } = ui.explorer;
+  const root = $('#tree');
+  if (!host || !hosts.has(host)) { root.innerHTML = ''; return; }
+  root.innerHTML = '';
+  const box = h('div');
+  root.append(box);
+  try {
+    await server.call({ t: 'connect', host });
+    const r = await server.rpc(host, 'ls', { path: path || '~' });
+    if (!path || path === '~') { ui.explorer.path = r.path; $('#explorer-path').value = r.path; save(); }
+    renderDir(box, host, r, 0);
+  } catch (e) {
+    box.append(h('div', { class: 'dim', style: 'padding:6px 10px' }, e.message));
+  }
+}
+function renderDir(box, host, listing, depth) {
+  box.innerHTML = '';
+  for (const it of listing.items) {
+    const p = joinp(listing.path, it.name);
+    const k = host + ':' + p;
+    const kids = h('div');
+    const node = h('div', {
+      class: 'node' + (it.dir ? ' dir' : '') + (it.name.startsWith('.') ? ' hidden' : ''),
+      style: `padding-left:${8 + depth * 12}px`, draggable: 'true', title: p,
+      onclick: async () => {
+        selectNode(node, { host, path: p, dir: it.dir });
+        if (it.dir) {
+          if (expanded.has(k)) { expanded.delete(k); kids.innerHTML = ''; tw.textContent = '▸'; }
+          else { expanded.add(k); tw.textContent = '▾'; await loadInto(kids, host, p, depth + 1); }
+          saveExpanded();
+        } else openFile(host, p);
+      },
+      oncontextmenu: (e) => { selectNode(node, { host, path: p, dir: it.dir }); ctxmenu(e, nodeMenu(host, p, it.dir, listing.path)); },
+      ondragstart: (e) => {
+        e.dataTransfer.setData('application/x-ccdeck-path', JSON.stringify([host, p]));
+        e.dataTransfer.setData('text/plain', p);
+      },
+    });
+    const tw = h('span', { class: 'tw' }, it.dir ? (expanded.has(k) ? '▾' : '▸') : '');
+    node.append(tw, h('span', { class: 'nm' }, it.name));
+    if (it.dir) {
+      // drop local files onto a folder to upload them there
+      node.addEventListener('dragover', (e) => { if (e.dataTransfer.types.includes('Files')) { e.preventDefault(); node.classList.add('droptarget'); } });
+      node.addEventListener('dragleave', () => node.classList.remove('droptarget'));
+      node.addEventListener('drop', (e) => { e.preventDefault(); node.classList.remove('droptarget'); uploadTo(host, p, [...e.dataTransfer.files]); });
+    }
+    box.append(node, kids);
+    if (it.dir && expanded.has(k)) loadInto(kids, host, p, depth + 1);
+  }
+  if (!listing.items.length) box.append(h('div', { class: 'dim', style: `padding-left:${20 + depth * 12}px` }, '(empty)'));
+}
+async function loadInto(box, host, path, depth) {
+  try { renderDir(box, host, await server.rpc(host, 'ls', { path }), depth); }
+  catch (e) { box.innerHTML = ''; box.append(h('div', { class: 'dim', style: `padding-left:${20 + depth * 12}px` }, e.message)); }
+}
+function selectNode(node, info) {
+  document.querySelectorAll('.node.sel').forEach((n) => n.classList.remove('sel'));
+  node.classList.add('sel');
+  selectedNode = info;
+}
+function nodeMenu(host, p, isDir, parent) {
+  const dir = isDir ? p : parent;
+  const items = [];
+  if (!isDir) items.push(['Open', () => openFile(host, p)]);
+  if (isDir) items.push(['Open as explorer root', () => setExplorer(host, p)], ['New session here…', () => newSession(host, p)]);
+  items.push(
+    ['Paste path into terminal', () => { if (activeTerm) { activeTerm.term.paste(shq(p) + ' '); activeTerm.term.focus(); } }],
+    ['Copy path', () => navigator.clipboard.writeText(p)],
+    '-',
+    ['New file…', () => newFileIn(host, dir)],
+    ['New folder…', () => newDirIn(host, dir)],
+    ['Upload files here…', () => pickFiles((fs) => uploadTo(host, dir, fs))],
+    ['Rename…', async () => {
+      const r = await modal('Rename', [{ key: 'name', label: 'New name', value: basename(p) }], 'Rename');
+      if (r && r.name) { await server.rpc(host, 'move', { src: p, dst: joinp(dirname(p), r.name) }).catch((e) => toast(e.message, true)); renderTree(); }
+    }],
+    ['Delete', async () => {
+      if (!(await confirmBox(`Delete ${p}${isDir ? ' and everything in it' : ''}?`, 'Delete'))) return;
+      await server.rpc(host, 'delete', { path: p }).catch((e) => toast(e.message, true));
+      renderTree();
+    }],
+  );
+  return items;
+}
+function targetDir() {
+  if (selectedNode && selectedNode.host === ui.explorer.host) return selectedNode.dir ? selectedNode.path : dirname(selectedNode.path);
+  return ui.explorer.path;
+}
+async function newFileIn(host, dir) {
+  const r = await modal('New file', [{ key: 'name', label: `In ${dir}`, value: '' }], 'Create');
+  if (!r || !r.name) return;
+  const p = joinp(dir, r.name);
+  try { await server.rpc(host, 'write', { path: p, text: '' }); renderTree(); openFile(host, p); }
+  catch (e) { toast(e.message, true); }
+}
+async function newDirIn(host, dir) {
+  const r = await modal('New folder', [{ key: 'name', label: `In ${dir}`, value: '' }], 'Create');
+  if (!r || !r.name) return;
+  await server.rpc(host, 'mkdir', { path: joinp(dir, r.name) }).catch((e) => toast(e.message, true));
+  renderTree();
+}
+async function uploadTo(host, dir, fs) {
+  for (const f of fs) {
+    try { await server.rpc(host, 'write', { path: joinp(dir, f.name), b64: await fileB64(f) }); }
+    catch (e) { toast(`${f.name}: ${e.message}`, true); }
+  }
+  toast(`Uploaded ${fs.length} file(s) to ${dir}`);
+  renderTree();
+}
+
+// ------------------------------------------------------------------------- editor (Monaco)
+const files = new Map(); // key -> {host, path, model, mtime, tab, savedVersion, view}
+let activeFile = null;
+let editor = null;
+const monacoReady = new Promise((resolve) => {
+  require.config({ paths: { vs: '/vendor/monaco/vs' } });
+  require(['vs/editor/editor.main'], () => {
+    monaco.editor.defineTheme('ccdeck', { base: 'vs-dark', inherit: true, rules: [], colors: { 'editor.background': '#1e1f22' } });
+    editor = monaco.editor.create($('#editor-host'), {
+      theme: 'ccdeck', automaticLayout: true, fontSize: 13, minimap: { enabled: true }, scrollBeyondLastLine: false,
+      fontFamily: getComputedStyle(document.body).getPropertyValue('--mono'), renderWhitespace: 'selection', model: null,
+    });
+    editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS, () => activeFile && saveFile(activeFile));
+    resolve();
+  });
+});
+
+async function openFile(host, path, activate = true) {
+  const key = host + ':' + path;
+  let f = files.get(key);
+  if (!f) {
+    await monacoReady;
+    let r;
+    try { r = await server.rpc(host, 'read', { path }); }
+    catch (e) { return toast(e.message, true); }
+    if (r.binary) return toast(`${basename(path)} is binary (${r.size} bytes) — not opening`, true);
+    const uri = monaco.Uri.from({ scheme: 'ccdeck', authority: host.replace(/[^\w.-]/g, '_'), path: path.startsWith('/') ? path : '/' + path });
+    const model = monaco.editor.getModel(uri) || monaco.editor.createModel(r.text, undefined, uri);
+    f = { key, host, path, model, mtime: r.mtime, savedVersion: model.getAlternativeVersionId(), view: null };
+    f.tab = h('div', { class: 'tab', title: `${host}:${path}`, onclick: () => activateFile(f),
+      onauxclick: (e) => { if (e.button === 1) closeFile(f); },
+      oncontextmenu: (e) => ctxmenu(e, [
+        ['Save', () => saveFile(f)], ['Reload from disk', () => reloadFile(f)],
+        ['Paste path into terminal', () => activeTerm && activeTerm.term.paste(shq(path) + ' ')],
+        ['Reveal in explorer', () => setExplorer(host, dirname(path))], '-', ['Close', () => closeFile(f)],
+      ]) },
+      h('span', { class: 'label' }, basename(path)),
+      h('span', { class: 'x', title: 'Close', onclick: (e) => { e.stopPropagation(); closeFile(f); } }, h('span', { class: 'xc' }, '×')));
+    model.onDidChangeContent(() => f.tab.classList.toggle('dirty', model.getAlternativeVersionId() !== f.savedVersion));
+    files.set(key, f);
+    $('#editor-tabs').append(f.tab);
+  }
+  if (activate) activateFile(f);
+  save();
+  return f;
+}
+function activateFile(f) {
+  if (activeFile && editor) activeFile.view = editor.saveViewState();
+  activeFile = f;
+  $('#main').classList.remove('no-editor');
+  $('#editor-host .empty')?.remove();
+  editor.setModel(f.model);
+  if (f.view) editor.restoreViewState(f.view);
+  editor.focus();
+  for (const x of files.values()) x.tab.classList.toggle('active', x === f);
+  save();
+}
+async function saveFile(f, force = false) {
+  try {
+    const r = await server.rpc(f.host, 'write', { path: f.path, text: f.model.getValue(), expect_mtime: force ? null : f.mtime });
+    if (r.conflict) {
+      if (await confirmBox(`${basename(f.path)} changed on disk since you opened it (Claude may have edited it). Overwrite?`, 'Overwrite')) return saveFile(f, true);
+      return;
+    }
+    f.mtime = r.mtime;
+    f.savedVersion = f.model.getAlternativeVersionId();
+    f.tab.classList.remove('dirty');
+  } catch (e) { toast('Save failed: ' + e.message, true); }
+}
+async function reloadFile(f) {
+  try {
+    const r = await server.rpc(f.host, 'read', { path: f.path });
+    f.model.setValue(r.text);
+    f.mtime = r.mtime;
+    f.savedVersion = f.model.getAlternativeVersionId();
+    f.tab.classList.remove('dirty');
+  } catch (e) { toast(e.message, true); }
+}
+// pick up edits Claude makes to open files: reload clean buffers whose mtime changed
+setInterval(async () => {
+  if (!activeFile || document.hidden) return;
+  const f = activeFile;
+  if (f.tab.classList.contains('dirty')) return;
+  try {
+    const r = await server.rpc(f.host, 'read', { path: f.path });
+    if (r.mtime !== f.mtime && !f.tab.classList.contains('dirty') && !r.binary) {
+      const view = editor.saveViewState();
+      f.model.setValue(r.text); f.mtime = r.mtime; f.savedVersion = f.model.getAlternativeVersionId();
+      editor.restoreViewState(view);
+    }
+  } catch {}
+}, 2500);
+async function closeFile(f) {
+  if (f.tab.classList.contains('dirty') && !(await confirmBox(`Discard unsaved changes to ${basename(f.path)}?`, 'Discard'))) return;
+  f.model.dispose();
+  f.tab.remove();
+  files.delete(f.key);
+  if (activeFile === f) {
+    activeFile = null;
+    const n = [...files.values()].pop();
+    if (n) activateFile(n);
+    else { editor.setModel(null); $('#main').classList.add('no-editor'); }
+  }
+  save();
+}
+
+// ------------------------------------------------------------------------- layout & shortcuts
+function setupDividers() {
+  const app = $('#app');
+  app.style.setProperty('--side-w', ui.sideW + 'px');
+  app.style.setProperty('--editor-w', ui.editorW + '%');
+  app.style.setProperty('--sessions-h', ui.sessionsH + '%');
+  const drag = (el, onMove) => el.addEventListener('mousedown', (e) => {
+    e.preventDefault();
+    const mm = (ev) => onMove(ev);
+    const mu = () => { removeEventListener('mousemove', mm); removeEventListener('mouseup', mu); save(); document.body.style.cursor = ''; };
+    addEventListener('mousemove', mm); addEventListener('mouseup', mu);
+  });
+  drag($('#main-divider'), (e) => {
+    const r = $('#main').getBoundingClientRect();
+    ui.editorW = Math.max(15, Math.min(85, ((e.clientX - r.left) / r.width) * 100));
+    app.style.setProperty('--editor-w', ui.editorW + '%');
+  });
+  drag($('#side-divider'), (e) => {
+    const r = $('#sidebar').getBoundingClientRect();
+    ui.sessionsH = Math.max(10, Math.min(85, ((e.clientY - r.top) / r.height) * 100));
+    app.style.setProperty('--sessions-h', ui.sessionsH + '%');
+  });
+  $('#sidebar').addEventListener('mousedown', (e) => {
+    const r = $('#sidebar').getBoundingClientRect();
+    if (e.clientX < r.right - 4) return;
+    e.preventDefault();
+    const mm = (ev) => { ui.sideW = Math.max(160, Math.min(600, ev.clientX)); app.style.setProperty('--side-w', ui.sideW + 'px'); };
+    const mu = () => { removeEventListener('mousemove', mm); removeEventListener('mouseup', mu); save(); };
+    addEventListener('mousemove', mm); addEventListener('mouseup', mu);
+  });
+}
+document.addEventListener('keydown', (e) => {
+  const k = e.key.toLowerCase();
+  if (e.ctrlKey && e.shiftKey && k === 'n') { e.preventDefault(); newSession(); }
+  else if (e.ctrlKey && e.shiftKey && k === 'e') { e.preventDefault(); $('#main').classList.toggle('no-editor'); }
+  else if (e.altKey && /^[1-9]$/.test(e.key)) {
+    const t = [...terms.values()][+e.key - 1];
+    if (t) { e.preventDefault(); activateTerm(t); }
+  }
+}, true);
+
+// ------------------------------------------------------------------------- boot
+function boot() {
+  const tabs = $('#term-tabs');
+  tabs.append(h('span', { class: 'spacer' }),
+    h('button', { class: 'tb-btn', title: 'Send image/file to the active session', onclick: () => activeTerm && pickFiles((fs) => activeTerm.sendFiles(fs)) }, 'Attach…'),
+    h('button', { class: 'tb-btn', title: 'Toggle editor (Ctrl+Shift+E)', onclick: () => $('#main').classList.toggle('no-editor') }, 'Editor'),
+    h('button', { class: 'tb-btn', title: 'New session (Ctrl+Shift+N)', onclick: () => newSession() }, '＋ New'));
+  $('#main').classList.add('no-editor');
+  setupDividers();
+  $('#btn-add-host').onclick = addHost;
+  $('#btn-refresh').onclick = renderTree;
+  $('#btn-up').onclick = () => setExplorer(ui.explorer.host, dirname(ui.explorer.path));
+  $('#btn-new-file').onclick = () => newFileIn(ui.explorer.host, targetDir());
+  $('#btn-new-dir').onclick = () => newDirIn(ui.explorer.host, targetDir());
+  $('#explorer-host').onchange = (e) => setExplorer(e.target.value, '~');
+  $('#explorer-path').addEventListener('keydown', (e) => { if (e.key === 'Enter') setExplorer(ui.explorer.host, e.target.value.trim() || '~'); });
+
+  let restored = false;
+  server.onOpen.push(async () => {
+    await refreshHosts().catch((e) => toast(e.message, true));
+    if (!restored) {
+      restored = true;
+      for (const t of ui.terms) if (hosts.has(t.host)) openTerm(t.host, t.id, null, false);
+      const a = terms.get(ui.activeTerm) || [...terms.values()][0];
+      if (a) activateTerm(a);
+      updateEmpty();
+      if (ui.explorer.host && hosts.has(ui.explorer.host)) setExplorer(ui.explorer.host, ui.explorer.path || '~');
+      else if (hosts.size) setExplorer([...hosts.keys()][0], '~');
+      const fl = ui.files.slice(); const af = ui.activeFile;
+      for (const f of fl) await openFile(f.host, f.path, false).catch(() => {});
+      const fa = files.get(af) || [...files.values()][0];
+      if (fa) activateFile(fa);
+    } else {
+      for (const t of terms.values()) t.attach(); // server restarted: reattach everything
+    }
+    for (const x of hosts.values()) if (x.state === 'up') listSessions(x.name);
+  });
+  server.connect();
+}
+boot();

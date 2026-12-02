@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ccdeck</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 viewBox=%270 0 16 16%27%3E%3Crect width=%2716%27 height=%2716%27 rx=%273%27 fill=%27%23d97757%27/%3E%3Cpath d=%27M4 5l3 3-3 3M8 11h4%27 stroke=%27%231a1a1a%27 stroke-width=%271.6%27 fill=%27none%27/%3E%3C/svg%3E">
+<link rel="stylesheet" href="/vendor/xterm/css/xterm.css">
+<link rel="stylesheet" href="/vendor/monaco/vs/editor/editor.main.css">
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<div id="app">
+  <aside id="sidebar">
+    <section id="sessions-pane">
+      <header class="pane-head">
+        <span>SESSIONS</span>
+        <span class="actions">
+          <button id="btn-add-host" title="Add host">＋ host</button>
+        </span>
+      </header>
+      <div id="hosts"></div>
+    </section>
+    <div class="hdivider" id="side-divider"></div>
+    <section id="explorer-pane">
+      <header class="pane-head">
+        <span>EXPLORER</span>
+        <span class="actions">
+          <button id="btn-new-file" title="New file">＋file</button>
+          <button id="btn-new-dir" title="New folder">＋dir</button>
+          <button id="btn-up" title="Parent folder">↑</button>
+          <button id="btn-refresh" title="Refresh">⟳</button>
+        </span>
+      </header>
+      <div id="explorer-root">
+        <select id="explorer-host"></select>
+        <input id="explorer-path" spellcheck="false">
+      </div>
+      <div id="tree"></div>
+    </section>
+  </aside>
+  <main id="main">
+    <section id="editor-group" class="group">
+      <div class="tabbar" id="editor-tabs"></div>
+      <div id="editor-host"><div class="empty">Open a file from the explorer</div></div>
+    </section>
+    <div class="vdivider" id="main-divider"></div>
+    <section id="term-group" class="group">
+      <div class="tabbar" id="term-tabs">
+      </div>
+      <div id="terms">
+        <div class="empty" id="term-empty">
+          <div>
+            <p><b>ccdeck</b> — sessions live on the host, not in this window.</p>
+            <p>Close this window, restart, update, lose Wi-Fi: reopen and they're still there.</p>
+            <p>Pick a session on the left, or press <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>N</kbd> for a new one.</p>
+            <p class="dim">Paste (<kbd>Ctrl</kbd>+<kbd>V</kbd>) or drop an image into a terminal to send it to Claude.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+  <footer id="status"><span id="st-conn">●</span><span id="st-msg"></span><span id="st-right"></span></footer>
+</div>
+<div id="modal-root"></div>
+<div id="toasts"></div>
+<div id="ctxmenu" hidden></div>
+<input type="file" id="file-pick" multiple hidden>
+<script src="/vendor/xterm/lib/xterm.js"></script>
+<script src="/vendor/xterm-fit/addon-fit.js"></script>
+<script src="/vendor/xterm-links/addon-web-links.js"></script>
+<script src="/vendor/xterm-unicode/addon-unicode11.js"></script>
+<script src="/vendor/monaco/vs/loader.js"></script>
+<script src="/app.js"></script>
+</body>
+</html>

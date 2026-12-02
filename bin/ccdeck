@@ -1,0 +1,69 @@
+#!/usr/bin/env bash
+# ccdeck launcher
+set -euo pipefail
+ROOT="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
+PORT="${CCDECK_PORT:-7681}"
+TOKEN_FILE="$HOME/.config/ccdeck/token"
+NODE="$(command -v node || true)"
+url() { echo "http://127.0.0.1:$PORT/?t=$(cat "$TOKEN_FILE")"; }
+running() { curl -s -o /dev/null --max-time 1 "http://127.0.0.1:$PORT/" ; }
+start() {
+  if running; then return; fi
+  if systemctl --user cat ccdeck.service >/dev/null 2>&1; then systemctl --user start ccdeck.service
+  else nohup "$NODE" "$ROOT/server/index.js" >"$HOME/.config/ccdeck/server.log" 2>&1 & fi
+  for _ in $(seq 50); do running && return; sleep 0.1; done
+  echo "ccdeck server didn't start; see: journalctl --user -u ccdeck" >&2; exit 1
+}
+open_app() {
+  start
+  for b in google-chrome chromium chromium-browser microsoft-edge brave-browser; do
+    if command -v "$b" >/dev/null; then exec "$b" --app="$(url)" --class=ccdeck >/dev/null 2>&1; fi
+  done
+  xdg-open "$(url)"
+}
+install() {
+  mkdir -p "$HOME/.config/systemd/user" "$HOME/.local/bin" "$HOME/.local/share/applications" "$HOME/.config/ccdeck"
+  cat >"$HOME/.config/systemd/user/ccdeck.service" <<UNIT
+[Unit]
+Description=ccdeck local server (UI bridge; sessions live in holder processes)
+
+[Service]
+ExecStart=$NODE $ROOT/server/index.js
+Environment=CCDECK_PORT=$PORT
+Environment=PATH=$(dirname "$NODE"):/usr/local/bin:/usr/bin:/bin
+Restart=always
+RestartSec=1
+# Only restart the node process: local session holders must survive service restarts.
+KillMode=process
+
+[Install]
+WantedBy=default.target
+UNIT
+  systemctl --user daemon-reload
+  systemctl --user enable --now ccdeck.service
+  ln -sf "$ROOT/bin/ccdeck" "$HOME/.local/bin/ccdeck"
+  cat >"$HOME/.local/share/applications/ccdeck.desktop" <<DESK
+[Desktop Entry]
+Name=ccdeck
+Comment=Persistent Claude Code sessions over SSH
+Exec=$ROOT/bin/ccdeck
+Icon=utilities-terminal
+Terminal=false
+Type=Application
+Categories=Development;
+StartupWMClass=ccdeck
+DESK
+  echo "installed: systemd user service 'ccdeck', ~/.local/bin/ccdeck, app launcher 'ccdeck'"
+  echo "open with: ccdeck   (or the 'ccdeck' entry in your app menu)"
+}
+case "${1:-open}" in
+  open) open_app ;;
+  url) start; url ;;
+  start) start ;;
+  stop) systemctl --user stop ccdeck.service 2>/dev/null || pkill -f "$ROOT/server/index.js" || true ;;
+  restart) systemctl --user restart ccdeck.service ;;
+  install) install ;;
+  logs) journalctl --user -u ccdeck -f ;;
+  ls|attach|new|rm) exec python3 "$ROOT/remote/ccdeck.py" "$@" ;;
+  *) echo "usage: ccdeck [open|url|start|stop|restart|install|logs|ls|attach ID|new [cwd] [cmd]|rm ID]"; exit 1 ;;
+esac
