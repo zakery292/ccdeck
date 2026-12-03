@@ -17,6 +17,14 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   await send('Page.navigate', { url }); await sleep(3000);
   for (const e of evals) {
     if (e.startsWith('click:')) { const [x, y] = e.slice(6).split(',').map(Number); for (const type of ['mousePressed', 'mouseReleased']) await send('Input.dispatchMouseEvent', { type, x, y, button: 'left', clickCount: 1 }); continue; }
+    if (e.startsWith('drag:')) { // drag:x1,y1,x2,y2 — real mouse input, in steps
+      let [x1, y1, x2, y2] = e.slice(5).split(',').map(Number);
+      if (e === 'drag:') { const r = await send('Runtime.evaluate', { expression: 'JSON.stringify(window.__drag)', returnByValue: true }); [x1, y1, x2, y2] = JSON.parse(r.result.result.value); }
+      await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: x1, y: y1 });
+      await send('Input.dispatchMouseEvent', { type: 'mousePressed', x: x1, y: y1, button: 'left', buttons: 1, clickCount: 1 }); await sleep(100);
+      for (let i = 1; i <= 12; i++) { await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: x1 + (x2 - x1) * i / 12, y: y1 + (y2 - y1) * i / 12, button: 'left', buttons: 1 }); await sleep(80); }
+      await send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: x2, y: y2, button: 'left', buttons: 0, clickCount: 1 }); continue;
+    }
     if (e.startsWith('type:')) { for (const ch of e.slice(5)) { await send('Input.dispatchKeyEvent', { type: 'keyDown', text: ch, key: ch, unmodifiedText: ch }); await send('Input.dispatchKeyEvent', { type: 'keyUp', key: ch }); await sleep(40); } continue; }
     if (e.startsWith('sleep:')) { await sleep(+e.slice(6)); continue; } const r = await send('Runtime.evaluate', { expression: e, awaitPromise: true, returnByValue: true }); console.log('eval>', JSON.stringify(r.result?.result?.value ?? r.result?.exceptionDetails?.exception?.description).slice(0, 600)); }
   const s = await send('Page.captureScreenshot', { format: 'png' }); fs.writeFileSync(png, Buffer.from(s.result.data, 'base64'));

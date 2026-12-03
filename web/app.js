@@ -139,6 +139,38 @@ function ctxmenu(e, items) {
 }
 document.addEventListener('click', () => { $('#ctxmenu').hidden = true; });
 
+// ------------------------------------------------------------------------- clipboard
+async function copyText(text) {
+  if (!text) return;
+  try { await navigator.clipboard.writeText(text); }
+  catch {
+    // no clipboard permission without a click: fall back to a hidden textarea + execCommand
+    const ta = h('textarea', { style: 'position:fixed;left:-9999px' }); ta.value = text;
+    const prev = document.activeElement; document.body.append(ta); ta.select();
+    const ok = document.execCommand('copy'); ta.remove(); prev?.focus();
+    if (!ok) return toast('Copy failed: the browser blocked clipboard access', true);
+  }
+  toast(`Copied ${text.length > 60 ? text.length + ' characters' : '"' + text.replace(/\s+/g, ' ').trim() + '"'}`, false, 1500);
+}
+async function pasteInto(t) {
+  try {
+    const items = await navigator.clipboard.read().catch(() => null);
+    const img = items && items.find((it) => it.types.some((x) => x.startsWith('image/')));
+    if (img) {
+      const type = img.types.find((x) => x.startsWith('image/'));
+      const blob = await img.getType(type);
+      return t.sendFiles([new File([blob], 'pasted.' + type.split('/')[1], { type })]);
+    }
+    t.term.paste(await navigator.clipboard.readText());
+  } catch (e) { toast('Paste failed: ' + e.message + ' (Ctrl+V works too)', true); }
+  t.term.focus();
+}
+function screenText(term) {
+  const b = term.buffer.active, out = [];
+  for (let y = 0; y < term.rows; y++) out.push(b.getLine(b.viewportY + y)?.translateToString(true) ?? '');
+  return out.join('\n').replace(/\n+$/, '');
+}
+
 // ------------------------------------------------------------------------- server connection
 const server = {
   ws: null, seq: 0, pending: new Map(), up: false, backoff: 500, onOpen: [],
@@ -404,6 +436,16 @@ class TermTab {
     term.onBinary((d) => this.input(Uint8Array.from(d, (c) => c.charCodeAt(0))));
     term.onResize(({ cols, rows }) => this.att && server.frame('R', this.att, enc.encode(JSON.stringify({ cols, rows }))));
     term.attachCustomKeyEventHandler((e) => this.onKey(e));
+    // Claude Code turns on mouse tracking, so a plain drag selects inside Claude, which then
+    // asks the terminal to copy via OSC 52 (ESC ] 52 ; c ; <base64> BEL). Honour that.
+    term.parser.registerOscHandler(52, (data) => {
+      const i = data.indexOf(';');
+      const b64 = i < 0 ? '' : data.slice(i + 1);
+      if (this.replaying || !b64 || b64 === '?') return true; // old output / clipboard reads: ignore
+      try { copyText(dec.decode(Uint8Array.from(atob(b64), (c) => c.charCodeAt(0)))); } catch {}
+      return true;
+    });
+    this.el.addEventListener('contextmenu', (e) => this.onMenu(e));
     // image/file paste + drop -> upload to host, paste remote path
     this.el.addEventListener('paste', (e) => this.onPaste(e), true);
     this.el.addEventListener('dragover', (e) => { e.preventDefault(); this.el.classList.add('dragover'); });
@@ -434,13 +476,23 @@ class TermTab {
     const k = e.key.toLowerCase();
     if ((e.ctrlKey || e.metaKey) && k === 'v') return false; // let the browser fire a paste event (handles images)
     if ((e.ctrlKey || e.metaKey) && k === 'c' && (e.shiftKey || this.term.hasSelection())) {
-      if (this.term.hasSelection()) { navigator.clipboard.writeText(this.term.getSelection()); this.term.clearSelection(); }
+      if (this.term.hasSelection()) { copyText(this.term.getSelection()); this.term.clearSelection(); }
       e.preventDefault();
       return false;
     }
     if (e.ctrlKey && e.shiftKey && (k === 'n' || k === 'w')) return false; // app shortcuts
     if (e.altKey && /^[1-9]$/.test(e.key)) return false;
     return true;
+  }
+  onMenu(e) {
+    const sel = this.term.getSelection();
+    ctxmenu(e, [
+      [sel ? 'Copy' : 'Copy (Shift+drag to select first)', () => sel && copyText(sel)],
+      ['Paste', () => pasteInto(this)],
+      ['Select all', () => this.term.selectAll()],
+      '-',
+      ['Copy whole screen', () => copyText(screenText(this.term))],
+    ]);
   }
   async onPaste(e) {
     const files = [...(e.clipboardData?.files || [])];
