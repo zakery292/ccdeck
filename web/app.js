@@ -35,7 +35,7 @@ function save() {
     ui.activeTerm = activeTerm ? activeTerm.key : null;
     ui.files = [...files.values()].map((f) => ({ host: f.host, path: f.path }));
     ui.activeFile = activeFile ? activeFile.key : null;
-    workspace();
+    workspaces();
     localStorage.setItem(STORE_KEY, JSON.stringify(ui));
   }, 200);
 }
@@ -227,6 +227,8 @@ async function listSessions(name) {
   if (!x || x.state !== 'up') return;
   try {
     x.sessions = await server.rpc(name, 'list');
+    const ids = new Set(x.sessions.map((s) => name + '/' + s.id));
+    for (const k of Object.keys(workspaces())) if (k.startsWith(name + '/') && !ids.has(k)) { delete ui.workspaces[k]; save(); }
     renderHosts();
     for (const t of terms.values()) if (t.host === name) {
       const s = x.sessions.find((s) => s.id === t.id);
@@ -333,6 +335,8 @@ async function newSession(host, cwd) {
     await server.call({ t: 'connect', host: r.host });
     const s = await server.rpc(r.host, 'new', { cwd: r.cwd, cmd: r.cmd, name: r.name || null, cols: 120, rows: 36 });
     t0.remove();
+    workspaces()[r.host + '/' + s.id] = [{ host: r.host, path: r.cwd.replace(/(.)\/+$/, '$1') },
+      ...(r.addDirs ? extraDirs(r.host, r.cwd) : []).map((path) => ({ host: r.host, path }))];
     await listSessions(r.host);
     openTerm(r.host, s.id, s);
   } catch (e) { toast('New session failed: ' + e.message, true, 8000); }
@@ -517,7 +521,9 @@ class TermTab {
     if (wasUp) this.setState('reconnecting', 'ccdeck server restarting — will reattach…');
   }
   updateMeta(s) {
+    const hadCwd = !!this.meta?.cwd;
     this.meta = s;
+    if (activeTerm === this && !hadCwd && s.cwd && !workspaces()[this.key]) renderTree();
     if (this.tab) $('.label', this.tab).textContent = s.name || s.id;
     if (s.state === 'lost' && this.state !== 'dead') this.setState('dead', 'holder process is gone (host rebooted?)');
   }
@@ -536,7 +542,7 @@ class TermTab {
     this.el.remove();
     this.tab?.remove();
     terms.delete(this.key);
-    if (activeTerm === this) { activeTerm = null; const n = [...terms.values()].pop(); n ? activateTerm(n) : updateEmpty(); }
+    if (activeTerm === this) { activeTerm = null; const n = [...terms.values()].pop(); n ? activateTerm(n) : (updateEmpty(), renderTree()); }
     renderHosts();
     save();
   }
@@ -590,7 +596,7 @@ function activateTerm(t) {
     t.term.focus();
     if (server.up && (!t.att || t.state === 'dead')) t.attach();
   });
-  if (!workspace().length) renderTree(); // refresh the "Add <cwd>" shortcut
+  if (treeKey !== wsKey()) renderTree();
   renderHosts();
   updateStatus();
   save();
@@ -631,12 +637,30 @@ function saveExpanded() { localStorage.setItem('ccdeck.expanded', JSON.stringify
 // Roots can be on different hosts. Persisted in ui.workspace.
 const rootKey = (r) => 'root:' + r.host + ':' + r.path;
 const within = (p, root) => p === root || p.startsWith(root.endsWith('/') ? root : root + '/');
-function workspace() {
-  if (!Array.isArray(ui.workspace)) {
-    ui.workspace = ui.explorer && ui.explorer.path ? [{ host: ui.explorer.host, path: ui.explorer.path }] : [];
+// Each session has its own workspace, like a VS Code window: switching session
+// switches the explorer. Key '' is the workspace shown when no session is active.
+const wsKey = () => activeTerm ? activeTerm.key : '';
+function workspaces() {
+  if (!ui.workspaces || typeof ui.workspaces !== 'object') {
+    const old = Array.isArray(ui.workspace) ? ui.workspace
+      : ui.explorer && ui.explorer.path ? [{ host: ui.explorer.host, path: ui.explorer.path }] : [];
+    ui.workspaces = { '': old };
+    delete ui.workspace;
   }
-  return ui.workspace;
+  return ui.workspaces;
 }
+// The active session's folder list. A session seen for the first time starts with its cwd.
+function workspace() {
+  const all = workspaces(), k = wsKey();
+  if (!all[k]) {
+    if (!activeTerm) all[k] = [];
+    else if (activeTerm.meta?.cwd) all[k] = [{ host: activeTerm.host, path: activeTerm.meta.cwd }];
+    else return []; // cwd not known yet; seeded once the session list arrives
+  }
+  return all[k];
+}
+function setWorkspace(list) { workspaces()[wsKey()] = list; }
+let treeKey = null; // whose workspace the tree is showing
 async function addFolder(host, path) {
   if (!host || !path) {
     host = host || activeTerm?.host || workspace()[0]?.host || [...hosts.keys()][0];
@@ -648,21 +672,23 @@ async function addFolder(host, path) {
     host = r.host; path = r.path;
   }
   path = path.replace(/(.)\/+$/, '$1');
-  const isNew = !workspace().some((w) => w.host === host && w.path === path);
-  if (isNew) workspace().push({ host, path });
+  const ws = workspace();
+  const isNew = !ws.some((w) => w.host === host && w.path === path);
+  if (isNew) setWorkspace([...ws, { host, path }]);
   if (isNew) offerAddDir(host, path);
   expanded.add(rootKey({ host, path }));
   saveExpanded(); save(); renderTree();
 }
 function offerAddDir(host, path) {
-  const targets = [...terms.values()].filter((t) => t.host === host && t.state === 'live' && isClaude(t.meta.cmd) && !within(path, t.meta.cwd || ''));
+  // the workspace belongs to the active session, so only that session is offered the folder
+  const targets = [activeTerm].filter((t) => t && t.host === host && t.state === 'live' && isClaude(t.meta.cmd) && !within(path, t.meta.cwd || ''));
   if (!targets.length) return;
   const el = toast(h('span', {},
-    `Tell ${targets.length} running Claude session${targets.length > 1 ? 's' : ''} on ${host} about ${basename(path)}? `,
+    `Tell Claude in ${targets[0].meta.name || targets[0].id} about ${basename(path)}? `,
     h('button', { class: 'primary', style: 'margin-left:6px', onclick: () => {
       el.remove();
       for (const t of targets) sendAddDir(t, path);
-      toast('Sent /add-dir. Each session asks you to confirm (session only, or remember).');
+      toast('Sent /add-dir. Claude asks you to confirm (session only, or remember).');
     } }, 'Add to Claude'),
     h('button', { style: 'margin-left:4px', onclick: () => el.remove() }, 'No')), false, 20000);
 }
@@ -672,7 +698,7 @@ function sendAddDir(t, path) {
   setTimeout(() => t.input(enc.encode('\r')), 400);
 }
 function removeFolder(root) {
-  ui.workspace = workspace().filter((w) => !(w.host === root.host && w.path === root.path));
+  setWorkspace(workspace().filter((w) => !(w.host === root.host && w.path === root.path)));
   save(); renderTree();
 }
 // "Browse cwd" / "Reveal": expand inside an existing root, otherwise add it as a root
@@ -690,6 +716,10 @@ async function setExplorer(host, path) {
 async function renderTree() {
   const root = $('#tree');
   root.innerHTML = '';
+  if (treeKey !== wsKey()) selectedNode = null;
+  treeKey = wsKey();
+  $('#ws-title').textContent = activeTerm ? (activeTerm.meta?.name || activeTerm.id) : '';
+  $('#ws-title').title = activeTerm ? `Folders for session ${activeTerm.key}` : '';
   const ws = workspace();
   if (!ws.length) {
     root.append(h('div', { class: 'ws-empty' },
