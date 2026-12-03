@@ -222,11 +222,26 @@ function onHostStatus(m) {
   if (m.state === 'up') listSessions(m.name);
   renderHosts();
 }
+// Sessions whose holder vanished (host rebooted) are restarted automatically, once per
+// page load: Claude comes back with --resume of the conversation it was showing.
+const reviveTried = new Set();
+async function reviveSessions(name, list, manual = false) {
+  const ok = [];
+  for (const s of list) {
+    reviveTried.add(name + '/' + s.id);
+    try { await server.rpc(name, 'revive', { id: s.id }); ok.push(s.name || s.id); }
+    catch (e) { toast(`Couldn't resume ${s.name || s.id} on ${name}: ${e.message}`, true, 8000); }
+  }
+  if (ok.length) toast(`Resumed ${ok.length} session${ok.length > 1 ? 's' : ''} on ${name} after restart: ${ok.join(', ')}`, false, 6000);
+  if (ok.length || manual) await listSessions(name);
+}
 async function listSessions(name) {
   const x = hosts.get(name);
   if (!x || x.state !== 'up') return;
   try {
     x.sessions = await server.rpc(name, 'list');
+    const lost = x.sessions.filter((s) => s.state === 'lost' && !reviveTried.has(name + '/' + s.id));
+    if (lost.length) return reviveSessions(name, lost);
     const ids = new Set(x.sessions.map((s) => name + '/' + s.id));
     for (const k of Object.keys(workspaces())) if (k.startsWith(name + '/') && !ids.has(k)) { delete ui.workspaces[k]; save(); }
     renderHosts();
@@ -285,6 +300,7 @@ function sessMenu(host, s) {
     ['Rename…', () => renameSession(host, s)],
     ['Show folder in explorer', () => setExplorer(host, s.cwd)],
     ['New session here…', () => newSession(host, s.cwd)],
+    ...(s.state === 'lost' ? [[s.claude_session ? 'Resume (claude --resume)' : 'Restart', () => reviveSessions(host, [s], true)]] : []),
     '-', [s.state === 'running' ? 'Kill session' : 'Remove', () => killSession(host, s)],
   ];
 }
@@ -525,7 +541,7 @@ class TermTab {
     this.meta = s;
     if (activeTerm === this && !hadCwd && s.cwd && !workspaces()[this.key]) renderTree();
     if (this.tab) $('.label', this.tab).textContent = s.name || s.id;
-    if (s.state === 'lost' && this.state !== 'dead') this.setState('dead', 'holder process is gone (host rebooted?)');
+    if (s.state === 'lost' && this.state !== 'dead') this.setState('dead', 'holder process is gone (host rebooted?) — right-click the session › Resume');
   }
   setState(state, msg) {
     this.state = state;

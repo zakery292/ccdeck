@@ -32,6 +32,7 @@ import pty
 import re
 import traceback
 import select
+import shlex
 import shutil
 import signal
 import socket
@@ -173,7 +174,7 @@ class Holder:
         if not os.path.isdir(cwd):
             cwd = os.path.expanduser("~")
         shell = os.environ.get("SHELL") or "/bin/sh"
-        cmd = m.get("cmd") or ""
+        cmd = m.get("run_cmd") or m.get("cmd") or ""
         pid, fd = pty.fork()
         if pid == 0:
             try:
@@ -203,6 +204,7 @@ class Holder:
         fcntl.fcntl(fd, fcntl.F_SETFL, fl | os.O_NONBLOCK)
         m["child_pid"] = pid
         m["holder_pid"] = os.getpid()
+        m["boot_id"] = boot_id()
         m["state"] = "running"
         write_meta(self.sid, m)
 
@@ -457,6 +459,99 @@ def new_id():
     return base64.b32encode(os.urandom(5)).decode().lower()[:6]
 
 
+_BOOT = None
+
+
+def boot_id():
+    """Identifies the current boot, so a reboot is detected even if a holder's pid got reused."""
+    global _BOOT
+    if _BOOT is None:
+        try:
+            with open("/proc/sys/kernel/random/boot_id") as f:
+                _BOOT = f.read().strip()
+        except OSError:
+            try:
+                import subprocess
+                out = subprocess.run(["sysctl", "-n", "kern.boottime"], capture_output=True, text=True).stdout
+                _BOOT = (re.search(r"sec = (\d+)", out) or re.search(r"(.+)", out or "?")).group(1)
+            except Exception:
+                _BOOT = "?"
+    return _BOOT
+
+
+def ppid_map():
+    """pid -> parent pid for every process (Linux: /proc, elsewhere: ps)."""
+    out = {}
+    if os.path.isdir("/proc/self"):
+        for d in os.listdir("/proc"):
+            if d.isdigit():
+                try:
+                    with open("/proc/%s/stat" % d) as f:
+                        st = f.read()
+                    out[int(d)] = int(st[st.rindex(")") + 2:].split()[1])
+                except (OSError, ValueError):
+                    pass
+        return out
+    import subprocess
+    try:
+        txt = subprocess.run(["ps", "-axo", "pid=,ppid="], capture_output=True, text=True, timeout=5).stdout
+    except Exception:
+        return out
+    for line in txt.splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+            out[int(parts[0])] = int(parts[1])
+    return out
+
+
+def claude_sessions_dir():
+    return os.path.join(os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude"), "sessions")
+
+
+def track_claude(running):
+    """Record which Claude Code conversation each running session is showing.
+
+    Claude Code writes ~/.claude/sessions/<pid>.json with its current sessionId; the
+    Claude process is our shell child or a descendant of it. Stored as meta
+    claude_session so a session lost to a reboot can be resumed with --resume <id>.
+    """
+    if not running:
+        return
+    try:
+        files = [f for f in os.listdir(claude_sessions_dir()) if f.endswith(".json")]
+    except OSError:
+        return
+    found = {}
+    pmap = None
+    by_child = {m["child_pid"]: m for m in running if m.get("child_pid")}
+    for fn in files:
+        try:
+            with open(os.path.join(claude_sessions_dir(), fn)) as f:
+                d = json.load(f)
+            pid, csid = int(d["pid"]), d["sessionId"]
+        except Exception:
+            continue
+        if pmap is None:
+            pmap = ppid_map()
+        p, hops = pid, 0
+        while p and p > 1 and hops < 12:
+            if p in by_child:
+                m = by_child[p]
+                prev = found.get(m["id"])
+                if not prev or d.get("updatedAt", 0) > prev[1]:
+                    found[m["id"]] = (csid, d.get("updatedAt", 0))
+                break
+            p, hops = pmap.get(p), hops + 1
+    for sid, (csid, _) in found.items():
+        m = read_meta(sid)
+        if m and m.get("claude_session") != csid:
+            m["claude_session"] = csid
+            write_meta(sid, m)
+            for x in running:
+                if x["id"] == sid:
+                    x["claude_session"] = csid
+
+
 def list_sessions():
     out = []
     for fn in sorted(os.listdir(SDIR)):
@@ -467,12 +562,83 @@ def list_sessions():
         if not m:
             continue
         hp = m.get("holder_pid")
-        if hp and not pid_alive(hp):
+        if hp and (not pid_alive(hp) or m.get("boot_id", boot_id()) != boot_id()):
             m["state"] = "lost"  # holder gone (e.g. host rebooted)
+        elif hp and "boot_id" not in m:
+            m["boot_id"] = boot_id()  # holders started by older versions
+            write_meta(sid, m)
         m["id"] = sid
         out.append(m)
     out.sort(key=lambda m: m.get("created", 0))
+    try:
+        track_claude([m for m in out if m.get("state") == "running"])
+    except Exception:
+        pass
     return out
+
+
+def has_transcript(csid):
+    import glob
+    base = os.path.dirname(claude_sessions_dir())
+    return bool(glob.glob(os.path.join(glob.escape(base), "projects", "*", glob.escape(csid) + ".jsonl")))
+
+
+def resume_cmd(cmd, csid):
+    """`claude ...` -> `claude --resume <csid> ...`, dropping any resume/continue/session-id
+    options the original command had. csid None = unknown (best guess: --continue);
+    "" = known to have no conversation yet (start fresh)."""
+    try:
+        argv = shlex.split(cmd or "")
+    except ValueError:
+        return cmd
+    if not argv or argv[0] != "claude":
+        return cmd
+    rest, i = [], 1
+    while i < len(argv):
+        a = argv[i]
+        if a in ("-c", "--continue", "--fork-session"):
+            i += 1
+        elif a in ("-r", "--resume"):
+            i += 2 if i + 1 < len(argv) and not argv[i + 1].startswith("-") else 1
+        elif a == "--session-id":
+            i += 2
+        elif a.startswith(("--resume=", "--session-id=")):
+            i += 1
+        else:
+            rest.append(a)
+            i += 1
+    head = ["claude", "--resume", csid] if csid else ["claude"] if csid == "" else ["claude", "--continue"]
+    return " ".join(shlex.quote(x) for x in head + rest)
+
+
+def revive_session(sid):
+    """Restart a session whose holder is gone (host rebooted), under the same id.
+    Claude sessions come back with --resume of the conversation they were showing."""
+    ensure_dirs()
+    with open(os.path.join(SDIR, sid + ".lock"), "w") as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)  # two clients reviving at once
+        m = read_meta(sid)
+        if not m:
+            raise RuntimeError("no such session")
+        hp = m.get("holder_pid")
+        if hp and pid_alive(hp) and m.get("boot_id", boot_id()) == boot_id():
+            return m  # already alive
+        csid = m.get("claude_session")
+        if csid and not has_transcript(csid):
+            csid = ""  # Claude was open but nothing was said: nothing to resume
+        m["run_cmd"] = resume_cmd(m.get("cmd") or "", csid)
+        for k in ("holder_pid", "child_pid", "exit_code", "exited_at", "boot_id"):
+            m.pop(k, None)
+        m["state"] = "starting"
+        m["revived"] = time.time()
+        write_meta(sid, m)
+        try:
+            os.unlink(sock_path(sid))  # stale socket from the dead holder
+        except OSError:
+            pass
+        if not daemonize_holder(sid):
+            raise RuntimeError("holder failed to start")
+        return read_meta(sid) or m
 
 
 def create_session(name=None, cwd=None, cmd=None, cols=120, rows=36):
@@ -493,13 +659,13 @@ def create_session(name=None, cwd=None, cmd=None, cols=120, rows=36):
 
 def remove_session(sid):
     m = read_meta(sid)
-    if m and m.get("holder_pid") and pid_alive(m["holder_pid"]):
+    if m and m.get("holder_pid") and pid_alive(m["holder_pid"]) and m.get("boot_id", boot_id()) == boot_id():
         try:
             os.kill(m["holder_pid"], signal.SIGTERM)
         except OSError:
             pass
         time.sleep(0.2)
-    for p in (sock_path(sid), meta_path(sid)):
+    for p in (sock_path(sid), meta_path(sid), os.path.join(SDIR, sid + ".lock")):
         try:
             os.unlink(p)
         except OSError:
@@ -590,6 +756,8 @@ def rpc_dispatch(req, mux):
     if op == "new":
         return create_session(a.get("name"), a.get("cwd"), a.get("cmd"),
                               int(a.get("cols") or 120), int(a.get("rows") or 36))
+    if op == "revive":
+        return revive_session(a["id"])
     if op == "remove":
         return remove_session(a["id"])
     if op == "rename":

@@ -58,7 +58,10 @@ python3 ~/.ccdeck/ccdeck.py rm <id>
 
 ## Limits
 
-* A host **reboot** ends its sessions (shown as `lost`). Use `claude --continue` to pick the conversation back up.
+* A host **reboot** kills the processes, but not the session: ccdeck remembers which Claude conversation each
+  session was showing (from `~/.claude/sessions/<pid>.json`) and, when it next sees the session `lost`, restarts it
+  under the same id with `claude --resume <conversation>` (same folder, same `--add-dir`s). Tabs reattach by themselves.
+  Scrollback from before the reboot is gone; the conversation isn't. Plain shells are just restarted.
 * If a host sets `KillUserProcesses=yes` in logind, sessions die when SSH logs out. That's off by default on Ubuntu/Debian.
 * The editor is Monaco without language servers: syntax highlighting, search, multi-cursor; no go-to-definition.
 
