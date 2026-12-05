@@ -32,6 +32,11 @@ cd ~/ccdeck && npm install
 ccdeck                    # opens the app window (Chrome --app)
 ```
 
+Works on Linux and macOS. Needs node, python3, ssh and a Chromium browser (Chrome, Edge, Brave...).
+On macOS `install` sets up a launchd agent (`dev.ccdeck.server`, starts at login) and
+`~/Applications/ccdeck.app` (Spotlight: ccdeck). Hosts can be any mix of Linux and macOS.
+In the terminal, Shift+drag (Option+drag on macOS) selects text even while Claude has the mouse.
+
 Hosts: **＋ host** in the sidebar takes an alias from `~/.ssh/config` or `user@host`
 (stored in `~/.config/ccdeck/hosts.json`). Hosts must accept non-interactive key auth (BatchMode).
 

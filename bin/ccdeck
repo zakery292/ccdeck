@@ -5,23 +5,79 @@ ROOT="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
 PORT="${CCDECK_PORT:-7681}"
 TOKEN_FILE="$HOME/.config/ccdeck/token"
 NODE="$(command -v node || true)"
+MAC=0; [ "$(uname)" = Darwin ] && MAC=1
+PLIST="$HOME/Library/LaunchAgents/dev.ccdeck.server.plist"
+LOG="$HOME/.config/ccdeck/server.log"
 url() { echo "http://127.0.0.1:$PORT/?t=$(cat "$TOKEN_FILE")"; }
 running() { curl -s -o /dev/null --max-time 1 "http://127.0.0.1:$PORT/" ; }
 start() {
   if running; then return; fi
-  if systemctl --user cat ccdeck.service >/dev/null 2>&1; then systemctl --user start ccdeck.service
-  else nohup "$NODE" "$ROOT/server/index.js" >"$HOME/.config/ccdeck/server.log" 2>&1 & fi
+  mkdir -p "$HOME/.config/ccdeck"
+  if [ $MAC = 1 ] && [ -f "$PLIST" ]; then launchctl kickstart "gui/$(id -u)/dev.ccdeck.server" 2>/dev/null || launchctl bootstrap "gui/$(id -u)" "$PLIST"
+  elif [ $MAC = 0 ] && systemctl --user cat ccdeck.service >/dev/null 2>&1; then systemctl --user start ccdeck.service
+  else nohup "$NODE" "$ROOT/server/index.js" >"$LOG" 2>&1 & fi
   for _ in $(seq 50); do running && return; sleep 0.1; done
-  echo "ccdeck server didn't start; see: journalctl --user -u ccdeck" >&2; exit 1
+  echo "ccdeck server didn't start; see: ccdeck logs" >&2; exit 1
 }
 open_app() {
   start
+  if [ $MAC = 1 ]; then
+    for b in "Google Chrome" "Chromium" "Microsoft Edge" "Brave Browser"; do
+      if [ -d "/Applications/$b.app" ] || [ -d "$HOME/Applications/$b.app" ]; then exec open -na "$b" --args --app="$(url)"; fi
+    done
+    exec open "$(url)"
+  fi
   for b in google-chrome chromium chromium-browser microsoft-edge brave-browser; do
     if command -v "$b" >/dev/null; then exec "$b" --app="$(url)" --class=ccdeck >/dev/null 2>&1; fi
   done
   xdg-open "$(url)"
 }
+install_mac() {
+  mkdir -p "$HOME/Library/LaunchAgents" "$HOME/.config/ccdeck" "$HOME/Applications"
+  cat >"$PLIST" <<PL
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>dev.ccdeck.server</string>
+  <key>ProgramArguments</key><array><string>$NODE</string><string>$ROOT/server/index.js</string></array>
+  <key>EnvironmentVariables</key><dict>
+    <key>CCDECK_PORT</key><string>$PORT</string>
+    <key>PATH</key><string>$(dirname "$NODE"):/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+  </dict>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <!-- local session holders must survive the server being restarted -->
+  <key>AbandonProcessGroup</key><true/>
+  <key>StandardOutPath</key><string>$LOG</string>
+  <key>StandardErrorPath</key><string>$LOG</string>
+</dict></plist>
+PL
+  launchctl bootout "gui/$(id -u)/dev.ccdeck.server" 2>/dev/null || true
+  launchctl bootstrap "gui/$(id -u)" "$PLIST"
+  # clickable app for Spotlight / Launchpad / Dock
+  local app="$HOME/Applications/ccdeck.app"
+  rm -rf "$app"; mkdir -p "$app/Contents/MacOS"
+  cat >"$app/Contents/Info.plist" <<PL
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleName</key><string>ccdeck</string>
+  <key>CFBundleIdentifier</key><string>dev.ccdeck.launcher</string>
+  <key>CFBundleExecutable</key><string>ccdeck</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>LSUIElement</key><true/>
+</dict></plist>
+PL
+  printf '#!/bin/bash\nexec "%s/bin/ccdeck" open\n' "$ROOT" >"$app/Contents/MacOS/ccdeck"
+  chmod +x "$app/Contents/MacOS/ccdeck"
+  for d in /usr/local/bin "$HOME/.local/bin"; do
+    if [ -w "$d" ]; then ln -sf "$ROOT/bin/ccdeck" "$d/ccdeck"; echo "linked $d/ccdeck"; break; fi
+  done
+  echo "installed: launchd agent dev.ccdeck.server (starts at login), ~/Applications/ccdeck.app"
+  echo "open with: ccdeck   (or Spotlight: ccdeck)"
+}
 install() {
+  [ $MAC = 1 ] && { install_mac; return; }
   mkdir -p "$HOME/.config/systemd/user" "$HOME/.local/bin" "$HOME/.local/share/applications" "$HOME/.config/ccdeck"
   cat >"$HOME/.config/systemd/user/ccdeck.service" <<UNIT
 [Unit]
@@ -60,10 +116,15 @@ case "${1:-open}" in
   open) open_app ;;
   url) start; url ;;
   start) start ;;
-  stop) systemctl --user stop ccdeck.service 2>/dev/null || pkill -f "$ROOT/server/index.js" || true ;;
-  restart) systemctl --user restart ccdeck.service ;;
+  stop)
+    if [ $MAC = 1 ] && [ -f "$PLIST" ]; then launchctl bootout "gui/$(id -u)/dev.ccdeck.server" 2>/dev/null || true
+    else systemctl --user stop ccdeck.service 2>/dev/null || pkill -f "$ROOT/server/index.js" || true; fi ;;
+  restart)
+    if [ $MAC = 1 ] && [ -f "$PLIST" ]; then launchctl kickstart -k "gui/$(id -u)/dev.ccdeck.server"
+    elif [ $MAC = 0 ] && systemctl --user cat ccdeck.service >/dev/null 2>&1; then systemctl --user restart ccdeck.service
+    else pkill -f "$ROOT/server/index.js" || true; start; fi ;;
   install) install ;;
-  logs) journalctl --user -u ccdeck -f ;;
+  logs) if [ $MAC = 1 ] || ! systemctl --user cat ccdeck.service >/dev/null 2>&1; then tail -f "$LOG"; else journalctl --user -u ccdeck -f; fi ;;
   ls|attach|new|rm) exec python3 "$ROOT/remote/ccdeck.py" "$@" ;;
   *) echo "usage: ccdeck [open|url|start|stop|restart|install|logs|ls|attach ID|new [cwd] [cmd]|rm ID]"; exit 1 ;;
 esac

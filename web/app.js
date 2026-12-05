@@ -140,6 +140,7 @@ function ctxmenu(e, items) {
 document.addEventListener('click', () => { $('#ctxmenu').hidden = true; });
 
 // ------------------------------------------------------------------------- clipboard
+const IS_MAC = /Mac/.test(navigator.platform || navigator.userAgent);
 async function copyText(text) {
   if (!text) return;
   try { await navigator.clipboard.writeText(text); }
@@ -423,7 +424,7 @@ class TermTab {
     $('#terms').append(this.el);
     const term = this.term = new Terminal({
       fontFamily: getComputedStyle(document.body).getPropertyValue('--mono'), fontSize: 13, lineHeight: 1.1,
-      scrollback: 20000, theme: XTERM_THEME, allowProposedApi: true, cursorBlink: true, macOptionIsMeta: true,
+      scrollback: 20000, theme: XTERM_THEME, allowProposedApi: true, cursorBlink: true, macOptionIsMeta: true, macOptionClickForcesSelection: true,
     });
     this.fit = new FitAddon.FitAddon();
     term.loadAddon(this.fit);
@@ -487,7 +488,7 @@ class TermTab {
   onMenu(e) {
     const sel = this.term.getSelection();
     ctxmenu(e, [
-      [sel ? 'Copy' : 'Copy (Shift+drag to select first)', () => sel && copyText(sel)],
+      [sel ? 'Copy' : `Copy (${IS_MAC ? 'Option' : 'Shift'}+drag to select first)`, () => sel && copyText(sel)],
       ['Paste', () => pasteInto(this)],
       ['Select all', () => this.term.selectAll()],
       '-',
