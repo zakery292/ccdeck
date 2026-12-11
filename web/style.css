@@ -170,3 +170,6 @@ kbd { font: 11px var(--mono); background: var(--bg3); border: 1px solid var(--li
 #viewer .vw-body .bad { color: var(--bad); }
 #st-install { margin-left: auto; font-size: 11px; padding: 0 8px; line-height: 16px; }
 #st-install + #st-right { margin-left: 0; }
+#st-update { margin-left: auto; font-size: 11px; padding: 0 8px; line-height: 16px; }
+#st-update + #st-right, #st-update + #st-install { margin-left: 0; }
+#st-install + #st-update { margin-left: 6px; }

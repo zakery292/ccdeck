@@ -332,6 +332,7 @@ const server = {
         if (p) { this.pending.delete(m.id); m.ok ? p.resolve(m.result) : p.reject(new Error(m.error)); }
       } else if (m.t === 'host') onHostStatus(m);
       else if (m.t === 'hostsChanged') refreshHosts();
+      else if (m.t === 'version') showVersion(m);
     };
   },
   call(msg) {
@@ -1256,6 +1257,35 @@ function boot() {
   server.connect();
 }
 boot();
+
+// ------------------------------------------------------------------------- self-update
+// The server checks GitHub for a newer release tag; updating restarts only the local server,
+// sessions keep running in their holders, and the page reloads onto the new version.
+let updating = false;
+function showVersion(v) {
+  const right = $('#st-right');
+  if (right) right.title = `ccdeck ${v.current}` + (v.latest ? ` · latest release ${v.latest}` : '');
+  $('#st-update')?.remove();
+  if (!v.available || updating) return;
+  const b = h('button', { id: 'st-update', class: 'primary', title: `Update ccdeck ${v.current} → ${v.latest}. Sessions keep running.`,
+    onclick: async () => {
+      b.disabled = true; b.textContent = 'Updating…';
+      try {
+        await server.call({ t: 'update' });
+        updating = true;
+        toast(`Updating to ${v.latest}… the window reloads when it's done. Sessions keep running.`, false, 15000);
+        setTimeout(() => { if (updating) { updating = false; b.disabled = false; b.textContent = `Update to ${v.latest}`; toast('Update did not finish: see ~/.config/ccdeck/update.log', true, 12000); } }, 120000);
+      } catch (e) { b.disabled = false; b.textContent = `Update to ${v.latest}`; toast('Update failed: ' + e.message, true); }
+    } }, `Update to ${v.latest}`);
+  $('#status').insertBefore(b, $('#st-right'));
+}
+server.onOpen.push(async () => {
+  try {
+    const v = await server.call({ t: 'version' });
+    if (updating && v.current) { location.reload(); return; }  // server came back after the update
+    showVersion(v);
+  } catch {}
+});
 
 // ------------------------------------------------------------------------- install as an app
 // Installed, Chrome gives ccdeck its own window, Dock/taskbar icon and Cmd-Tab entry

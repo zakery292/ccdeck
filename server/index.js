@@ -7,7 +7,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const crypto = require('crypto');
-const { spawn } = require('child_process');
+const { spawn, execFile } = require('child_process');
 const { WebSocketServer } = require('ws');
 
 const ROOT = path.resolve(__dirname, '..');
@@ -272,6 +272,35 @@ function waitUp(c, ms = 30000) {
   });
 }
 
+// ------------------------------------------------------------------------- self-update
+// Releases are git tags (vX.Y.Z) on origin; `ccdeck update` moves this checkout to the newest
+// one and restarts the server. Checked at start and every 6 hours.
+const git = (...args) => new Promise((resolve) => execFile('git', ['-C', ROOT, ...args], { timeout: 60000 },
+  (err, out) => resolve(err ? null : String(out).trim())));
+const ver = { current: require(path.join(ROOT, 'package.json')).version, latest: null, available: false, git: false, checked: 0 };
+async function checkUpdate() {
+  ver.git = (await git('rev-parse', '--is-inside-work-tree')) === 'true';
+  if (!ver.git) return ver;
+  ver.current = (await git('describe', '--tags', '--always')) || ver.current;
+  await git('fetch', '-q', '--tags', 'origin');
+  const latest = ((await git('tag', '-l', 'v*', '--sort=-v:refname')) || '').split('\n')[0] || null;
+  const was = ver.available;
+  ver.latest = latest;
+  ver.available = !!latest && (await git('merge-base', '--is-ancestor', latest, 'HEAD')) === null;
+  ver.checked = Date.now();
+  if (ver.available && !was) broadcast({ t: 'version', ...ver });
+  return ver;
+}
+setTimeout(checkUpdate, 3000);
+setInterval(checkUpdate, 6 * 3600 * 1000).unref();
+function runUpdate() {
+  fs.mkdirSync(CONF_DIR, { recursive: true });
+  const log = fs.openSync(path.join(CONF_DIR, 'update.log'), 'a');
+  fs.writeSync(log, `\n--- ${new Date().toISOString()} update from ${ver.current}\n`);
+  // detached: the updater restarts this server and must outlive it
+  spawn(path.join(ROOT, 'bin', 'ccdeck'), ['update'], { detached: true, stdio: ['ignore', log, log] }).unref();
+}
+
 async function handleMsg(ws, m) {
   const reply = (body) => ws.readyState === 1 && ws.send(JSON.stringify({ t: 'res', id: m.id, ...body }));
   try {
@@ -292,6 +321,13 @@ async function handleMsg(ws, m) {
         broadcast({ t: 'hostsChanged' });
         return reply({ ok: true });
       }
+      case 'version':
+        if (m.check || !ver.checked) await checkUpdate();
+        return reply({ ok: true, result: ver });
+      case 'update':
+        if (!ver.git) throw new Error('this install is not a git checkout');
+        runUpdate();
+        return reply({ ok: true });
       case 'connect': { const c = conn(m.host); await waitUp(c); return reply({ ok: true, result: c.status() }); }
       case 'disconnectHost': { conn(m.host).disconnect(); return reply({ ok: true }); }
       case 'rpc': {

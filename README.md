@@ -27,7 +27,8 @@ browser app (xterm.js + Monaco)  ──ws──▶  local server (node, 127.0.0.
 ## Install / run
 
 ```
-cd ~/ccdeck && npm install
+git clone https://github.com/zakery292/ccdeck.git ~/ccdeck
+cd ~/ccdeck && git checkout "$(git tag -l 'v*' --sort=-v:refname | head -1)" && npm install
 ./bin/ccdeck install      # systemd user service + ~/.local/bin/ccdeck + app-menu launcher
 ccdeck                    # opens the app window (Chrome --app)
 ```
@@ -36,6 +37,19 @@ Works on Linux and macOS. Needs node, python3, ssh and a Chromium browser (Chrom
 On macOS `install` sets up a launchd agent (`dev.ccdeck.server`, starts at login) and
 `~/Applications/ccdeck.app` (Spotlight: ccdeck). Hosts can be any mix of Linux and macOS.
 In the terminal, Shift+drag (Option+drag on macOS) selects text even while Claude has the mouse.
+
+### Updates
+
+The server checks GitHub for a newer release (a `vX.Y.Z` tag) at start and every 6 hours.
+When there is one, an **Update to vX.Y.Z** button appears in the status bar. It moves the checkout
+to that tag, runs `npm install` if dependencies changed, and restarts the server. Sessions keep
+running and the window reloads by itself. Log: `~/.config/ccdeck/update.log`. From a shell:
+`ccdeck update --check`, `ccdeck update`, `ccdeck version`. A checkout with local edits or
+unreleased commits is never updated. Remote hosts need nothing: the agent script is sent over ssh
+by hash, so a host picks up the new one on its next connect.
+
+Releasing (maintainer): commit, then `ccdeck release v1.2.3` bumps package.json, tags, pushes and
+creates the GitHub release.
 
 Hosts: **＋ host** in the sidebar takes an alias from `~/.ssh/config` or `user@host`
 (stored in `~/.config/ccdeck/hosts.json`). Hosts must accept non-interactive key auth (BatchMode).
