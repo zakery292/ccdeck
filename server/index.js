@@ -332,7 +332,10 @@ function onBinary(ws, buf) {
 
 // --------------------------------------------------------------------------- http
 const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.css': 'text/css', '.json': 'application/json',
-  '.svg': 'image/svg+xml', '.ttf': 'font/ttf', '.woff2': 'font/woff2', '.png': 'image/png', '.map': 'application/json' };
+  '.svg': 'image/svg+xml', '.ttf': 'font/ttf', '.woff2': 'font/woff2', '.png': 'image/png', '.map': 'application/json',
+  '.webmanifest': 'application/manifest+json' };
+// fetched by the browser without credentials when installing as an app; nothing secret in them
+const PUBLIC = /^\/(manifest\.webmanifest|icons\/[\w.-]+\.png)$/;
 const STATIC = [
   ['/vendor/xterm/', path.join(ROOT, 'node_modules/@xterm/xterm/')],
   ['/vendor/xterm-fit/', path.join(ROOT, 'node_modules/@xterm/addon-fit/lib/')],
@@ -356,7 +359,7 @@ const server = http.createServer((req, res) => {
     res.writeHead(302, { 'Set-Cookie': `ccdeck=${TOKEN}; HttpOnly; SameSite=Strict; Path=/; Max-Age=31536000`, Location: '/' });
     return res.end();
   }
-  if (!safeEq(cookieToken(req), TOKEN)) {
+  if (!PUBLIC.test(url.pathname) && !safeEq(cookieToken(req), TOKEN)) {
     res.writeHead(403, { 'Content-Type': 'text/plain' });
     return res.end('ccdeck: open the URL printed by `ccdeck url` (it carries the access token).\n');
   }

@@ -17,6 +17,14 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   await send('Page.navigate', { url }); await sleep(3000);
   for (const e of evals) {
     if (e.startsWith('click:')) { const [x, y] = e.slice(6).split(',').map(Number); for (const type of ['mousePressed', 'mouseReleased']) await send('Input.dispatchMouseEvent', { type, x, y, button: 'left', clickCount: 1 }); continue; }
+    if (e === 'clickw:') { // click at window.__click = [x, y] (real mouse input)
+      const r = await send('Runtime.evaluate', { expression: 'JSON.stringify(window.__click)', returnByValue: true });
+      const [x, y] = JSON.parse(r.result.result.value);
+      await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y }); await sleep(300);
+      for (const type of ['mousePressed', 'mouseReleased']) await send('Input.dispatchMouseEvent', { type, x, y, button: 'left', buttons: type === 'mousePressed' ? 1 : 0, clickCount: 1 });
+      continue;
+    }
+    if (e === 'installability') { const r = await send('Page.getInstallabilityErrors'); console.log('eval>', JSON.stringify(r.result)); continue; }
     if (e.startsWith('drag:')) { // drag:x1,y1,x2,y2 — real mouse input, in steps
       let [x1, y1, x2, y2] = e.slice(5).split(',').map(Number);
       if (e === 'drag:') { const r = await send('Runtime.evaluate', { expression: 'JSON.stringify(window.__drag)', returnByValue: true }); [x1, y1, x2, y2] = JSON.parse(r.result.result.value); }

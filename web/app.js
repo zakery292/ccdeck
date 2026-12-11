@@ -172,6 +172,136 @@ function screenText(term) {
   return out.join('\n').replace(/\n+$/, '');
 }
 
+// ------------------------------------------------------------------------- opening paths & links
+// Paths Claude prints (scratchpad files, screenshots...) live on the session's host:
+// images/PDF/HTML/video open in an in-app viewer, text in the editor, folders in the explorer.
+const VIEW_EXT = {
+  image: /\.(png|jpe?g|gif|webp|bmp|ico|avif|svg)$/i, pdf: /\.pdf$/i, html: /\.html?$/i, video: /\.(mp4|webm|mov|m4v)$/i, audio: /\.(mp3|wav|ogg|m4a|flac)$/i,
+};
+const MIME_BY_EXT = { png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp', bmp: 'image/bmp', ico: 'image/x-icon',
+  avif: 'image/avif', svg: 'image/svg+xml', pdf: 'application/pdf', html: 'text/html', htm: 'text/html', mp4: 'video/mp4', webm: 'video/webm',
+  mov: 'video/quicktime', m4v: 'video/mp4', mp3: 'audio/mpeg', wav: 'audio/wav', ogg: 'audio/ogg', m4a: 'audio/mp4', flac: 'audio/flac' };
+const viewKind = (p) => Object.keys(VIEW_EXT).find((k) => VIEW_EXT[k].test(p)) || null;
+
+function openUri(host, uri) {
+  if (/^file:/i.test(uri)) {
+    try { const u = new URL(uri); return openPath(host, decodeURIComponent(u.pathname)); } catch { return; }
+  }
+  if (/^https?:/i.test(uri)) return window.open(uri, '_blank', 'noopener');
+}
+async function openPath(host, p, line) {
+  let st;
+  try { await server.call({ t: 'connect', host }); st = await server.rpc(host, 'stat', { path: p }); }
+  catch (e) { return toast(e.message, true); }
+  if (!st.exists) return toast(`Not found on ${host}: ${p}`, true);
+  if (st.dir) return setExplorer(host, st.path);
+  const kind = viewKind(st.path);
+  if (!kind) {
+    await openFile(host, st.path);
+    if (line && editor && files.get(host + ':' + st.path)) { editor.revealLineInCenter(line); editor.setPosition({ lineNumber: line, column: 1 }); }
+    return;
+  }
+  return viewFile(host, st.path, kind, st.size);
+}
+let viewerUrl = null;
+async function viewFile(host, p, kind, size) {
+  closeViewer(false);
+  const body = h('div', { class: 'vw-body' }, h('div', { class: 'dim' }, `loading ${basename(p)}${size ? ' (' + fmtSize(size) + ')' : ''}…`));
+  const info = h('span', { class: 'vw-host' }, `${host} · ${dirname(p)}`);
+  const dl = h('button', {}, 'Download');
+  const bar = h('div', { class: 'vw-bar' },
+    h('span', { class: 'vw-name', title: `${host}:${p}` }, basename(p)), info,
+    h('span', { class: 'spacer' }),
+    kind === 'html' || /\.svg$/i.test(p) ? h('button', { onclick: () => { closeViewer(); openFile(host, p); } }, 'Open in editor') : null,
+    h('button', { onclick: () => { const t = activeTerm; closeViewer(); if (t) t.term.paste(shq(p) + ' '); } }, 'Paste path'),
+    h('button', { onclick: () => copyText(p) }, 'Copy path'),
+    dl,
+    h('button', { onclick: () => { closeViewer(); setExplorer(host, dirname(p)); } }, 'Show in explorer'),
+    h('button', { title: 'Close (Esc)', onclick: () => closeViewer() }, '✕'));
+  const root = h('div', { id: 'viewer', onclick: (e) => { if (e.target.id === 'viewer') closeViewer(); } }, h('div', { class: 'vw-win' }, bar, body));
+  document.body.append(root);
+  let r;
+  try { r = await server.rpc(host, 'readb64', { path: p }); }
+  catch (e) { body.innerHTML = ''; return body.append(h('div', { class: 'bad' }, e.message)); }
+  if (!document.body.contains(root)) return;
+  const bytes = Uint8Array.from(atob(r.b64), (c) => c.charCodeAt(0));
+  const blob = new Blob([bytes], { type: MIME_BY_EXT[p.split('.').pop().toLowerCase()] || 'application/octet-stream' });
+  viewerUrl = URL.createObjectURL(blob);
+  dl.onclick = () => { const a = h('a', { href: viewerUrl, download: basename(p) }); document.body.append(a); a.click(); a.remove(); };
+  body.innerHTML = '';
+  if (kind === 'image') {
+    const img = h('img', { src: viewerUrl, class: 'fit', title: 'Click: actual size / fit to window' });
+    img.onclick = () => img.classList.toggle('fit');
+    img.onload = () => { info.textContent = `${host} · ${img.naturalWidth}×${img.naturalHeight} · ${fmtSize(r.size)} · ${dirname(p)}`; };
+    body.append(img);
+  } else if (kind === 'video') body.append(h('video', { src: viewerUrl, controls: true, autoplay: true }));
+  else if (kind === 'audio') body.append(h('audio', { src: viewerUrl, controls: true, autoplay: true }));
+  else if (kind === 'pdf') body.append(h('iframe', { src: viewerUrl }));
+  // HTML runs sandboxed: scripts yes, but no access to ccdeck's origin (cookie / sessions)
+  else if (kind === 'html') body.append(h('iframe', { src: viewerUrl, sandbox: 'allow-scripts allow-popups allow-forms allow-modals' }));
+}
+function closeViewer(refocus = true) {
+  $('#viewer')?.remove();
+  if (viewerUrl) { URL.revokeObjectURL(viewerUrl); viewerUrl = null; }
+  if (refocus) focusTerm();
+}
+document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && $('#viewer')) { e.preventDefault(); e.stopPropagation(); closeViewer(); } }, true);
+function fmtSize(n) { return n < 1024 ? n + ' B' : n < 1048576 ? (n / 1024).toFixed(1) + ' KB' : (n / 1048576).toFixed(1) + ' MB'; }
+
+// Clickable file paths in terminal output. Claude hard-wraps long paths onto the next
+// (indented) line, so a path that runs to the right edge is joined with the next line.
+const PATH_RE = /(^|[\s'"`(\[<:=])((?:~|\/)[\w.@%+=,~\/-]*\/[\w.@%+=,~\/-]*[\w\/])(?::(\d+))?/g;
+const PATH_CONT_RE = /^(\s*)([\w.@%+=,~\/-]+)/;
+function pathLinkProvider(term, getHost) {
+  const text = (y) => term.buffer.active.getLine(y - 1)?.translateToString(true) ?? null; // y is 1-based
+  const reachesEdge = (line, end) => end >= line.replace(/\s+$/, '').length && end >= term.cols - 4;
+  function extend(segs, full) { // segs: [{y, x0 (0-based), x1 (exclusive)}]
+    let { y, x1 } = segs[segs.length - 1];
+    for (let i = 0; i < 4; i++) {
+      const cur = text(y), nxt = text(y + 1);
+      if (cur == null || nxt == null || !reachesEdge(cur, x1)) break;
+      const m = nxt.match(PATH_CONT_RE);
+      if (!m || !m[2]) break;
+      segs.push({ y: y + 1, x0: m[1].length, x1: m[1].length + m[2].length });
+      full += m[2]; y += 1; x1 = m[1].length + m[2].length;
+    }
+    return full;
+  }
+  function pathsStartingOn(y) {
+    const t = text(y), out = [];
+    if (t == null) return out;
+    for (const m of t.matchAll(PATH_RE)) {
+      const x0 = m.index + m[1].length;
+      if (m[2].split('/').filter(Boolean).length < 2 && !m[2].startsWith('~/')) continue; // skip /slash-commands
+      const segs = [{ y, x0, x1: x0 + m[2].length }];
+      const full = m[3] ? m[2] : extend(segs, m[2]);
+      out.push({ segs, full: full.replace(/[.,:;]+$/, ''), line: m[3] ? +m[3] : null });
+    }
+    return out;
+  }
+  return {
+    provideLinks(y, cb) {
+      const found = [];
+      // paths that began on earlier lines and wrap onto this one
+      for (let start = y - 1; start >= Math.max(1, y - 4); start--) {
+        const t = text(start);
+        if (t == null || t.replace(/\s+$/, '').length < term.cols - 4) break;
+        for (const p of pathsStartingOn(start)) if (p.segs.some((s) => s.y === y)) found.push(p);
+      }
+      const taken = found.map((p) => p.segs.find((s) => s.y === y));
+      for (const p of pathsStartingOn(y)) if (!taken.some((s) => p.segs[0].x0 >= s.x0 && p.segs[0].x0 < s.x1)) found.push(p);
+      cb(found.map((p) => {
+        const s = p.segs.find((x) => x.y === y);
+        return {
+          range: { start: { x: s.x0 + 1, y }, end: { x: s.x1, y } }, text: p.full,
+          decorations: { underline: true, pointerCursor: true },
+          activate: () => openPath(getHost(), p.full, p.line),
+        };
+      }));
+    },
+  };
+}
+
 // ------------------------------------------------------------------------- server connection
 const server = {
   ws: null, seq: 0, pending: new Map(), up: false, backoff: 500, onOpen: [],
@@ -425,10 +555,12 @@ class TermTab {
     const term = this.term = new Terminal({
       fontFamily: getComputedStyle(document.body).getPropertyValue('--mono'), fontSize: 13, lineHeight: 1.1,
       scrollback: 20000, theme: XTERM_THEME, allowProposedApi: true, cursorBlink: true, macOptionIsMeta: true, macOptionClickForcesSelection: true,
+      linkHandler: { allowNonHttpProtocols: true, activate: (e, uri) => openUri(this.host, uri) },
     });
     this.fit = new FitAddon.FitAddon();
     term.loadAddon(this.fit);
-    term.loadAddon(new WebLinksAddon.WebLinksAddon((e, uri) => window.open(uri, '_blank')));
+    term.loadAddon(new WebLinksAddon.WebLinksAddon((e, uri) => openUri(this.host, uri)));
+    term.registerLinkProvider(pathLinkProvider(term, () => this.host));
     const uni = new Unicode11Addon.Unicode11Addon();
     term.loadAddon(uni);
     term.unicode.activeVersion = '11';
@@ -856,7 +988,7 @@ function renderDir(box, host, listing, depth) {
           if (expanded.has(k)) { expanded.delete(k); kids.innerHTML = ''; tw.textContent = '▸'; }
           else { expanded.add(k); tw.textContent = '▾'; await loadInto(kids, host, p, depth + 1); }
           saveExpanded();
-        } else openFile(host, p);
+        } else openPath(host, p);
       },
       oncontextmenu: (e) => { selectNode(node, { host, path: p, dir: it.dir }); ctxmenu(e, nodeMenu(host, p, it.dir, listing.path)); },
       ondragstart: (e) => {
@@ -889,7 +1021,8 @@ function selectNode(node, info) {
 function nodeMenu(host, p, isDir, parent) {
   const dir = isDir ? p : parent;
   const items = [];
-  if (!isDir) items.push(['Open', () => openFile(host, p)]);
+  if (!isDir) items.push(['Open', () => openPath(host, p)]);
+  if (!isDir && viewKind(p)) items.push(['Open in editor', () => openFile(host, p)]);
   if (isDir) items.push(['New session here…', () => newSession(host, p)], ['Add folder to workspace', () => addFolder(host, p)]);
   items.push(
     ['Paste path into terminal', () => { if (activeTerm) { activeTerm.term.paste(shq(p) + ' '); activeTerm.term.focus(); } }],
@@ -1123,3 +1256,22 @@ function boot() {
   server.connect();
 }
 boot();
+
+// ------------------------------------------------------------------------- install as an app
+// Installed, Chrome gives ccdeck its own window, Dock/taskbar icon and Cmd-Tab entry
+// instead of being one more Chrome window.
+let installPrompt = null;
+window.addEventListener('beforeinstallprompt', (e) => {
+  e.preventDefault();
+  installPrompt = e;
+  if ($('#st-install')) return;
+  const b = h('button', { id: 'st-install', class: 'primary', title: 'Install ccdeck as its own app (Dock icon, Cmd-Tab / Alt-Tab)',
+    onclick: async () => {
+      if (!installPrompt) return;
+      installPrompt.prompt();
+      const { outcome } = await installPrompt.userChoice;
+      if (outcome === 'accepted') { b.remove(); installPrompt = null; }
+    } }, 'Install app');
+  $('#status').insertBefore(b, $('#st-right'));
+});
+window.addEventListener('appinstalled', () => { $('#st-install')?.remove(); toast('ccdeck installed as an app: open it from the Dock / Spotlight / app menu.', false, 8000); });

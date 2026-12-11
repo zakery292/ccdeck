@@ -22,6 +22,11 @@ start() {
 open_app() {
   start
   if [ $MAC = 1 ]; then
+    # installed as an app from the window's "Install app" button: Chrome's own app shim,
+    # with its own Dock icon and Cmd-Tab entry
+    for shim in "$HOME/Applications/Chrome Apps.localized/ccdeck.app" "$HOME/Applications/Chrome Apps/ccdeck.app"; do
+      [ -d "$shim" ] && exec open "$shim"
+    done
     for b in "Google Chrome" "Chromium" "Microsoft Edge" "Brave Browser"; do
       if [ -d "/Applications/$b.app" ] || [ -d "$HOME/Applications/$b.app" ]; then exec open -na "$b" --args --app="$(url)"; fi
     done

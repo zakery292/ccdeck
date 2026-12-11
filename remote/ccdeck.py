@@ -708,6 +708,25 @@ def fs_read(path, max_bytes=8 * 1024 * 1024):
         return {"path": path, "binary": True, "size": st.st_size, "mtime": st.st_mtime}
 
 
+def fs_stat(path):
+    path = os.path.abspath(os.path.expanduser(path))
+    try:
+        st = os.stat(path)
+    except OSError:
+        return {"path": path, "exists": False}
+    return {"path": path, "exists": True, "dir": stat.S_ISDIR(st.st_mode), "size": st.st_size, "mtime": st.st_mtime}
+
+
+def fs_read_b64(path, max_bytes=60 * 1024 * 1024):
+    """Raw bytes for the viewer (images, PDFs, HTML...)."""
+    path = os.path.expanduser(path)
+    st = os.stat(path)
+    if st.st_size > max_bytes:
+        raise RuntimeError("file too large to preview (%d MB)" % (st.st_size // (1024 * 1024)))
+    with open(path, "rb") as f:
+        return {"path": path, "size": st.st_size, "mtime": st.st_mtime, "b64": base64.b64encode(f.read()).decode()}
+
+
 def fs_write(path, text=None, b64=None, expect_mtime=None):
     path = os.path.realpath(os.path.expanduser(path))  # write through symlinks
     if expect_mtime is not None and os.path.exists(path):
@@ -776,6 +795,10 @@ def rpc_dispatch(req, mux):
         return fs_ls(a.get("path"))
     if op == "read":
         return fs_read(a["path"])
+    if op == "stat":
+        return fs_stat(a["path"])
+    if op == "readb64":
+        return fs_read_b64(a["path"])
     if op == "write":
         return fs_write(a["path"], a.get("text"), a.get("b64"), a.get("expect_mtime"))
     if op == "mkdir":
