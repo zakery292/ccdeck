@@ -89,7 +89,7 @@ kbd { font: 11px var(--mono); background: var(--bg3); border: 1px solid var(--li
 
 #editor-host { flex: 1; position: relative; min-height: 0; }
 #terms { flex: 1; position: relative; min-height: 0; background: #141517; }
-.term-wrap { position: absolute; inset: 0; padding: 4px 0 0 6px; display: none; }
+.term-wrap { position: absolute; inset: 0; padding: 4px 0 0 6px; display: none; background: #141517; }
 .term-wrap.active { display: block; }
 .term-wrap::before { content: ""; position: absolute; left: 0; top: 0; bottom: 0; width: 2px; background: transparent; }
 .term-wrap.focused::before { background: var(--accent); }
@@ -174,3 +174,4 @@ kbd { font: 11px var(--mono); background: var(--bg3); border: 1px solid var(--li
 #st-update { margin-left: auto; font-size: 11px; padding: 0 8px; line-height: 16px; }
 #st-update + #st-right, #st-update + #st-install { margin-left: 0; }
 #st-install + #st-update { margin-left: 6px; }
+.term-sized { position: absolute; bottom: 6px; right: 16px; z-index: 5; padding: 2px 8px; border-radius: 4px; font-size: 11px; color: var(--dim); background: var(--bg3); border: 1px solid var(--line); pointer-events: none; }

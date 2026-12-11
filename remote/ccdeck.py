@@ -831,7 +831,7 @@ def remove_session(sid):
         except OSError:
             pass
         time.sleep(0.2)
-    for p in (sock_path(sid), meta_path(sid), os.path.join(SDIR, sid + ".lock")):
+    for p in (sock_path(sid), meta_path(sid), os.path.join(SDIR, sid + ".lock"), os.path.join(SDIR, sid + ".size")):
         try:
             os.unlink(p)
         except OSError:
@@ -988,12 +988,104 @@ def rpc_dispatch(req, mux):
 # ----------------------------------------------------------------------------- mux
 
 class Mux:
+    """One per ccdeck server connected to this host. Several servers (say a desktop and a laptop)
+    can show the same session, but its pty has one size. The window the user last typed or
+    clicked in owns the size; the others are told it (S frames) and draw at that size, scaled.
+    Ownership is shared between muxes through ~/.ccdeck/s/<id>.size, so it works with any holder."""
+
     def __init__(self):
         self.out_lock = threading.Lock()
         self.chans = {}  # ch -> socket
         self.lock = threading.Lock()
         self.stdout = sys.stdout.buffer
         self.stdin = sys.stdin.buffer
+        self.sid_of = {}  # ch -> session id
+        self.size = {}  # ch -> [cols, rows] its window wants
+        self.told = {}  # ch -> last S payload sent
+        threading.Thread(target=self.size_watch, daemon=True).start()
+
+    # ---- size ownership
+    def me(self, ch):
+        return "%d:%d" % (os.getpid(), ch)
+
+    def read_owner(self, sid):
+        try:
+            with open(os.path.join(SDIR, sid + ".size")) as f:
+                return json.load(f)
+        except (OSError, ValueError):
+            return None
+
+    def owner_live(self, d):
+        if not d or "owner" not in d:
+            return False
+        pid, _, ch = d["owner"].partition(":")
+        if int(pid) == os.getpid():
+            return int(ch) in self.chans
+        return pid_alive(int(pid))
+
+    def take_size(self, ch, sid, cols, rows):
+        d = {"owner": self.me(ch), "cols": cols, "rows": rows}
+        path = os.path.join(SDIR, sid + ".size")
+        tmp = path + ".%d" % os.getpid()
+        try:
+            with open(tmp, "w") as f:
+                json.dump(d, f)
+            os.replace(tmp, path)
+        except OSError:
+            pass
+
+    def tell(self, ch, d):
+        if not d:
+            return
+        msg = json.dumps({"cols": d.get("cols"), "rows": d.get("rows"), "mine": d.get("owner") == self.me(ch)}).encode()
+        if self.told.get(ch) != msg:
+            self.told[ch] = msg
+            self.send(b"S", ch, msg)
+
+    def size_watch(self):
+        while True:
+            time.sleep(0.25)
+            with self.lock:
+                chans = [(ch, self.sid_of.get(ch)) for ch in self.chans]
+            cache = {}
+            for ch, sid in chans:
+                if sid:
+                    if sid not in cache:
+                        cache[sid] = self.read_owner(sid)
+                    self.tell(ch, cache[sid])
+
+    def client_frame(self, t, ch, payload, s):
+        """Route a D/R frame from a window to its session, applying size ownership."""
+        sid = self.sid_of.get(ch)
+        if sid and t == b"R":
+            try:
+                d = json.loads(payload.decode())
+                cols, rows = int(d["cols"]), int(d["rows"])
+            except Exception:
+                return
+            self.size[ch] = [cols, rows]
+            cur = self.read_owner(sid)
+            mine = (cur or {}).get("owner") == self.me(ch)
+            if d.get("attach") and not mine and self.owner_live(cur):
+                # (re)attaching doesn't take the size from a window in use elsewhere: the holder
+                # repaints at the current size and this window follows it until clicked/typed in
+                self.tell(ch, cur)
+                payload = json.dumps({"cols": cur["cols"], "rows": cur["rows"], "attach": True}).encode()
+            elif d.get("claim") or mine or not self.owner_live(cur):
+                self.take_size(ch, sid, cols, rows)
+                self.tell(ch, self.read_owner(sid))
+                if d.get("claim"):
+                    payload = json.dumps({"cols": cols, "rows": rows}).encode()
+            else:
+                return  # another window owns the size; this one draws at it, scaled
+        elif sid and t == b"D" and ch in self.size:
+            cur = self.read_owner(sid)
+            if (cur or {}).get("owner") != self.me(ch):
+                cols, rows = self.size[ch]  # typing here: this window takes the size
+                self.take_size(ch, sid, cols, rows)
+                s.sendall(pack(b"R", json.dumps({"cols": cols, "rows": rows}).encode()))
+                self.tell(ch, self.read_owner(sid))
+        s.sendall(pack(t, payload))
 
     def send(self, t, ch, payload):
         frame = t + struct.pack(">II", ch, len(payload)) + payload
@@ -1011,6 +1103,8 @@ class Mux:
         with self.lock:
             old = self.chans.pop(ch, None)
             self.chans[ch] = s
+            self.sid_of[ch] = sid
+            self.told.pop(ch, None)
         if old:
             old.close()
         threading.Thread(target=self.pump, args=(ch, s), daemon=True).start()
@@ -1019,6 +1113,9 @@ class Mux:
     def detach(self, ch):
         with self.lock:
             s = self.chans.pop(ch, None)
+            self.sid_of.pop(ch, None)
+            self.size.pop(ch, None)
+            self.told.pop(ch, None)
         if s:
             try:
                 s.shutdown(socket.SHUT_RDWR)
@@ -1069,7 +1166,10 @@ class Mux:
                     s = self.chans.get(ch)
                 if s:
                     try:
-                        s.sendall(pack(t, payload))
+                        if t == b"K":
+                            s.sendall(pack(t, payload))
+                        else:
+                            self.client_frame(t, ch, payload, s)
                     except OSError:
                         pass
         os._exit(0)

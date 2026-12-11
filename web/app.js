@@ -589,7 +589,7 @@ class TermTab {
     term.open(this.el);
     term.onData((d) => this.input(enc.encode(d)));
     term.onBinary((d) => this.input(Uint8Array.from(d, (c) => c.charCodeAt(0))));
-    term.onResize(({ cols, rows }) => this.att && server.frame('R', this.att, enc.encode(JSON.stringify({ cols, rows }))));
+    term.onResize(({ cols, rows }) => !this.silent && this.att && server.frame('R', this.att, enc.encode(JSON.stringify({ cols, rows }))));
     term.attachCustomKeyEventHandler((e) => this.onKey(e));
     // Claude Code turns on mouse tracking, so a plain drag selects inside Claude, which then
     // asks the terminal to copy via OSC 52 (ESC ] 52 ; c ; <base64> BEL). Honour that.
@@ -606,7 +606,10 @@ class TermTab {
     this.el.addEventListener('dragover', (e) => { e.preventDefault(); this.el.classList.add('dragover'); });
     this.el.addEventListener('dragleave', () => this.el.classList.remove('dragover'));
     this.el.addEventListener('drop', (e) => this.onDrop(e));
-    this.el.addEventListener('mousedown', () => setTimeout(() => this.term.focus(), 0));
+    this.el.addEventListener('mousedown', () => { this.claim(); setTimeout(() => this.term.focus(), 0); }, true);
+    // shown while another window (another computer) owns the session's size
+    this.sizeTag = h('div', { class: 'term-sized', hidden: true });
+    this.el.append(this.sizeTag);
     term.textarea.addEventListener('focus', () => this.el.classList.add('focused'));
     term.textarea.addEventListener('blur', () => this.el.classList.remove('focused'));
     this.ro = new ResizeObserver(() => this.doFit());
@@ -623,7 +626,49 @@ class TermTab {
       if (!txt) return;
       bytes = enc.encode(txt);
     }
+    this.claim();
     server.frame('D', this.att, bytes);
+  }
+  // ---- shared size: the window last typed/clicked in sets the pty size; the others follow it
+  onSize(r) {
+    this.remote = r;
+    this.applySize();
+  }
+  ownDims() {
+    const d = this.fit.proposeDimensions();
+    return d && d.cols > 1 ? d : null;
+  }
+  applySize() {
+    const r = this.remote, own = this.ownDims();
+    const follow = r && !r.mine && own && (r.cols !== own.cols || r.rows !== own.rows);
+    this.passive = !!follow;
+    const xel = this.term.element;
+    if (!follow) {
+      if (xel.style.transform) { xel.style.transform = ''; }
+      this.sizeTag.hidden = true;
+      if (own && (this.term.cols !== own.cols || this.term.rows !== own.rows)) this.doFit();
+      return;
+    }
+    if (this.term.cols !== r.cols || this.term.rows !== r.rows) {
+      this.silent = true;
+      try { this.term.resize(r.cols, r.rows); } finally { this.silent = false; }
+    }
+    const scr = xel.querySelector('.xterm-screen');
+    const sw = scr?.offsetWidth || 1, sh = scr?.offsetHeight || 1;
+    const k = Math.min(1, (this.el.clientWidth - 4) / sw, (this.el.clientHeight - 4) / sh);
+    xel.style.transformOrigin = '0 0';
+    xel.style.transform = k < 0.999 ? `scale(${k})` : '';
+    this.sizeTag.textContent = `${r.cols}×${r.rows} · sized by another window — click or type to fit this one`;
+    this.sizeTag.hidden = false;
+  }
+  claim() {
+    if (!this.passive || !this.att) return;
+    this.passive = false;
+    this.term.element.style.transform = '';
+    this.sizeTag.hidden = true;
+    this.silent = true;
+    try { this.fit.fit(); } catch {} finally { this.silent = false; }
+    server.frame('R', this.att, enc.encode(JSON.stringify({ cols: this.term.cols, rows: this.term.rows, claim: true })));
   }
   onKey(e) {
     if (e.type !== 'keydown') return true;
@@ -688,6 +733,12 @@ class TermTab {
   }
   doFit() {
     if (!this.el.classList.contains('active') || !this.el.offsetWidth) return;
+    if (this.passive) {
+      // following another window's size: remember ours with the session, just rescale
+      const own = this.ownDims();
+      if (own && this.att) server.frame('R', this.att, enc.encode(JSON.stringify(own)));
+      return this.applySize();
+    }
     try { this.fit.fit(); } catch {}
   }
   async attach() {
@@ -695,6 +746,8 @@ class TermTab {
     this.att = ++attSeq;
     byAtt.set(this.att, this);
     this.setState('connecting', 'connecting…');
+    this.passive = false; this.remote = null;
+    this.term.element.style.transform = ''; this.sizeTag.hidden = true;
     this.doFit();
     try {
       await server.call({ t: 'attach', att: this.att, host: this.host, session: this.id, cols: this.term.cols, rows: this.term.rows });
@@ -714,6 +767,7 @@ class TermTab {
         break;
       }
       case 'D': this.term.write(payload); break;
+      case 'S': this.onSize(JSON.parse(dec.decode(payload))); break;
       case 'Z':
         this.term.write('', () => {
           this.replaying = false;
