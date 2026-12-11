@@ -47,7 +47,7 @@ install_mac() {
   <key>ProgramArguments</key><array><string>$NODE</string><string>$ROOT/server/index.js</string></array>
   <key>EnvironmentVariables</key><dict>
     <key>CCDECK_PORT</key><string>$PORT</string>
-    <key>PATH</key><string>$(dirname "$NODE"):/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+    <key>PATH</key><string>$(dirname "$NODE"):/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
   </dict>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
@@ -93,7 +93,7 @@ Description=ccdeck local server (UI bridge; sessions live in holder processes)
 [Service]
 ExecStart=$NODE $ROOT/server/index.js
 Environment=CCDECK_PORT=$PORT
-Environment=PATH=$(dirname "$NODE"):/usr/local/bin:/usr/bin:/bin
+Environment=PATH=$(dirname "$NODE"):/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
 Restart=always
 RestartSec=1
 # Only restart the node process: local session holders must survive service restarts.

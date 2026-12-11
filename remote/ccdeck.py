@@ -462,6 +462,37 @@ def new_id():
 _BOOT = None
 
 
+def holder_alive(m, sid=None):
+    """True if this session's holder process is still running. A live pid alone is not enough
+    after a reboot (pids get reused), so the process must also be a ccdeck holder for this id.
+    Boot ids are only a fast path: they differ between environments on macOS when one side
+    could not read kern.boottime, and must never by themselves declare a live holder dead."""
+    hp = m.get("holder_pid")
+    if not hp or not pid_alive(hp):
+        return False
+    b = m.get("boot_id")
+    if b and b != "?" and boot_id() != "?" and b == boot_id():
+        return True
+    cmd = proc_cmdline(hp)
+    if cmd is None:
+        return b in (None, "?") or boot_id() == "?" or b == boot_id()
+    return "holder" in cmd and (sid or m.get("id") or "") in cmd
+
+
+def proc_cmdline(pid):
+    try:
+        with open("/proc/%d/cmdline" % pid, "rb") as f:
+            return f.read().replace(b"\0", b" ").decode("utf-8", "replace")
+    except OSError:
+        pass
+    try:
+        import subprocess
+        r = subprocess.run(["/bin/ps", "-o", "command=", "-p", str(pid)], capture_output=True, text=True)
+        return r.stdout.strip() if r.returncode == 0 else None
+    except Exception:
+        return None
+
+
 def boot_id():
     """Identifies the current boot, so a reboot is detected even if a holder's pid got reused."""
     global _BOOT
@@ -472,7 +503,7 @@ def boot_id():
         except OSError:
             try:
                 import subprocess
-                out = subprocess.run(["sysctl", "-n", "kern.boottime"], capture_output=True, text=True).stdout
+                out = subprocess.run(["/usr/sbin/sysctl", "-n", "kern.boottime"], capture_output=True, text=True).stdout
                 _BOOT = (re.search(r"sec = (\d+)", out) or re.search(r"(.+)", out or "?")).group(1)
             except Exception:
                 _BOOT = "?"
@@ -562,9 +593,9 @@ def list_sessions():
         if not m:
             continue
         hp = m.get("holder_pid")
-        if hp and (not pid_alive(hp) or m.get("boot_id", boot_id()) != boot_id()):
+        if hp and not holder_alive(m, sid):
             m["state"] = "lost"  # holder gone (e.g. host rebooted)
-        elif hp and "boot_id" not in m:
+        elif hp and m.get("boot_id") in (None, "?") and boot_id() != "?":
             m["boot_id"] = boot_id()  # holders started by older versions
             write_meta(sid, m)
         m["id"] = sid
@@ -621,7 +652,7 @@ def revive_session(sid):
         if not m:
             raise RuntimeError("no such session")
         hp = m.get("holder_pid")
-        if hp and pid_alive(hp) and m.get("boot_id", boot_id()) == boot_id():
+        if hp and holder_alive(m, sid):
             return m  # already alive
         csid = m.get("claude_session")
         if csid and not has_transcript(csid):
@@ -659,7 +690,7 @@ def create_session(name=None, cwd=None, cmd=None, cols=120, rows=36):
 
 def remove_session(sid):
     m = read_meta(sid)
-    if m and m.get("holder_pid") and pid_alive(m["holder_pid"]) and m.get("boot_id", boot_id()) == boot_id():
+    if m and m.get("holder_pid") and holder_alive(m, sid):
         try:
             os.kill(m["holder_pid"], signal.SIGTERM)
         except OSError:
