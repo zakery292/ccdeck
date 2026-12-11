@@ -342,16 +342,50 @@ class Holder:
         os.umask(old)
         lsock.listen(16)
         lsock.setblocking(False)
+        self.lsock, self.sock_ino = lsock, os.stat(sp).st_ino
+        self.heal_at = time.time() + 5
         errors = 0
         while True:
             try:
-                self.step(lsock)
+                if time.time() >= self.heal_at:
+                    self.heal_at = time.time() + 5
+                    self.heal()
+                self.step(self.lsock)
                 errors = 0
             except Exception:
                 # never let a bug kill the session: log and carry on
                 errors += 1
                 self.log("loop error:\n" + traceback.format_exc())
                 time.sleep(min(1.0, 0.05 * errors))
+
+    def heal(self):
+        """A running holder must stay reachable. If our socket or metadata vanished (deleted by
+        mistake, or by an old client) put them back. If another holder took the socket for this
+        id, leave it: we are a duplicate, listed as such by list_sessions."""
+        sp = sock_path(self.sid)
+        try:
+            if os.stat(sp).st_ino != self.sock_ino:
+                return
+        except FileNotFoundError:
+            ls = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            old = os.umask(0o077)
+            try:
+                ls.bind(sp)
+            finally:
+                os.umask(old)
+            ls.listen(16)
+            ls.setblocking(False)
+            try:
+                self.lsock.close()
+            except OSError:
+                pass
+            self.lsock, self.sock_ino = ls, os.stat(sp).st_ino
+            self.log("socket was missing: re-created")
+        if not os.path.exists(meta_path(self.sid)) and self.fd is not None:
+            m = dict(self.meta)
+            m.update(child_pid=self.pid, holder_pid=os.getpid(), boot_id=boot_id(), state="running")
+            write_meta(self.sid, m)
+            self.log("metadata was missing: re-written")
 
     def step(self, lsock):
         if True:
@@ -361,9 +395,9 @@ class Holder:
             wl = [s for s, c in self.clients.items() if c["out"]]
             if self.inq and self.fd is not None:
                 wl.append(self.fd)
-            timeout = None
+            timeout = 5.0  # wake now and then for heal()
             if self.nudge_at is not None:
-                timeout = max(0, self.nudge_at - time.time())
+                timeout = min(timeout, max(0, self.nudge_at - time.time()))
             try:
                 r, w, _ = select.select(rl, wl, [], timeout)
             except InterruptedError:
@@ -687,6 +721,81 @@ def has_codex_rollout(csid):
                           recursive=True))
 
 
+def proc_cmdlines():
+    """pid -> full command line, for this user's processes."""
+    out = {}
+    if os.path.isdir("/proc/self"):
+        uid = os.getuid()
+        for d in os.listdir("/proc"):
+            if d.isdigit():
+                try:
+                    if os.stat("/proc/" + d).st_uid != uid:
+                        continue
+                    with open("/proc/%s/cmdline" % d, "rb") as f:
+                        out[int(d)] = f.read().replace(b"\0", b" ").decode("utf-8", "replace").strip()
+                except OSError:
+                    pass
+        return out
+    import subprocess
+    try:
+        txt = subprocess.run(["/bin/ps", "-U", str(os.getuid()), "-o", "pid=,command="], capture_output=True, text=True, timeout=5).stdout
+    except Exception:
+        return out
+    for line in txt.splitlines():
+        parts = line.strip().split(None, 1)
+        if len(parts) == 2 and parts[0].isdigit():
+            out[int(parts[0])] = parts[1]
+    return out
+
+
+HOLDER_RE = re.compile(r"ccdeck[\w.-]*\.py holder(?:-bg)? ([a-z0-9]+)\s*$")
+
+
+def hidden_holders(listed):
+    """Holder processes ccdeck can't show: their metadata was deleted, or another holder
+    replaced them for the same id. They still run their program; list them so they can be
+    seen and stopped."""
+    known = {m.get("holder_pid") for m in listed if m.get("state") != "lost"}
+    names = {m["id"]: m.get("name") for m in listed}
+    cmds = proc_cmdlines()
+    kids = {}
+    for pid, (pp, _) in proc_names().items():
+        kids.setdefault(pp, []).append(pid)
+    out = []
+    for pid, cmd in cmds.items():
+        mm = HOLDER_RE.search(cmd)
+        if not mm or pid in known or pid == os.getpid():
+            continue
+        if kids.get(pid) is None:
+            continue  # forking holder-bg parent, or a holder whose program already ended
+        sid = mm.group(1)
+        child = kids[pid][0]
+        out.append({"id": "%s@%d" % (sid, pid), "sid": sid, "holder_pid": pid, "child_pid": child,
+                    "name": names.get(sid) or sid, "cmd": cmds.get(child, ""), "state": "hidden",
+                    "cwd": "", "created": 0})
+    return out
+
+
+def live_conversations():
+    """Claude conversation id -> pids of live Claude processes showing it."""
+    out = {}
+    d = claude_sessions_dir()
+    try:
+        files = [f for f in os.listdir(d) if f.endswith(".json")]
+    except OSError:
+        return out
+    for fn in files:
+        try:
+            with open(os.path.join(d, fn)) as f:
+                j = json.load(f)
+            pid = int(j["pid"])
+        except Exception:
+            continue
+        if pid_alive(pid):
+            out.setdefault(j["sessionId"], []).append(pid)
+    return out
+
+
 def list_sessions():
     out = []
     for fn in sorted(os.listdir(SDIR)):
@@ -710,6 +819,16 @@ def list_sessions():
             track([m for m in out if m.get("state") == "running"])
         except Exception:
             pass
+    try:
+        hidden = hidden_holders(out)
+        conv = live_conversations()
+        for m in out + hidden:
+            cs = m.get("claude_session")
+            if m.get("state") == "running" and cs and len(conv.get(cs, [])) > 1:
+                m["conv_open"] = len(conv[cs])  # the same conversation runs in other processes too
+        out += hidden
+    except Exception:
+        pass
     return out
 
 
@@ -793,6 +912,7 @@ def revive_session(sid):
             if csid and not has_transcript(csid):
                 csid = ""  # Claude was open but nothing was said: nothing to resume
         m["run_cmd"] = resume_cmd(m.get("cmd") or "", csid)
+        check_not_open(m["run_cmd"])
         for k in ("holder_pid", "child_pid", "exit_code", "exited_at", "boot_id"):
             m.pop(k, None)
         m["state"] = "starting"
@@ -807,8 +927,32 @@ def revive_session(sid):
         return read_meta(sid) or m
 
 
+def resumed_conversation(cmd):
+    """The conversation id `claude --resume <id>` / `codex resume <id>` names, if any."""
+    try:
+        argv = shlex.split(cmd or "")
+    except ValueError:
+        return None
+    for i, a in enumerate(argv[:-1]):
+        if argv[0] == "claude" and a in ("-r", "--resume") and re.match(r"^[0-9a-f-]{36}$", argv[i + 1]):
+            return argv[i + 1]
+    for a in argv:
+        if a.startswith("--resume=") and re.match(r"^[0-9a-f-]{36}$", a[9:]):
+            return a[9:]
+    return None
+
+
+def check_not_open(cmd):
+    cs = resumed_conversation(cmd)
+    pids = live_conversations().get(cs, []) if cs else []
+    if pids:
+        raise RuntimeError("that Claude conversation is already open (pid %s). Two copies would both write "
+                           "to it; use the session that has it, or stop that one first" % ", ".join(map(str, pids)))
+
+
 def create_session(name=None, cwd=None, cmd=None, cols=120, rows=36):
     ensure_dirs()
+    check_not_open(cmd)
     sid = new_id()
     cwd = os.path.expanduser(cwd or "~")
     meta = {
@@ -824,6 +968,14 @@ def create_session(name=None, cwd=None, cmd=None, cols=120, rows=36):
 
 
 def remove_session(sid):
+    if "@" in sid:  # a hidden holder: stop that process only, after checking what it is
+        base, pid = sid.split("@", 1)
+        pid = int(pid)
+        mm = HOLDER_RE.search(proc_cmdline(pid) or "")
+        if not mm or mm.group(1) != base:
+            raise RuntimeError("process %d is not a ccdeck holder for %s" % (pid, base))
+        os.kill(pid, signal.SIGTERM)
+        return True
     m = read_meta(sid)
     if m and m.get("holder_pid") and holder_alive(m, sid):
         try:

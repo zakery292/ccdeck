@@ -40,6 +40,7 @@ kbd { font: 11px var(--mono); background: var(--bg3); border: 1px solid var(--li
 .dot.connecting, .dot.starting { background: var(--warn); }
 .dot.down, .dot.lost { background: var(--bad); }
 .dot.exited { background: transparent; border: 1px solid var(--dim); }
+.dot.hidden { background: transparent; border: 1px dashed var(--bad); }
 .sess { display: flex; align-items: center; gap: 6px; padding: 3px 8px 3px 22px; cursor: pointer; }
 .sess:hover { background: var(--bg3); }
 .sess.open .name { color: #fff; }

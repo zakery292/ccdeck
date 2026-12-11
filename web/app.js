@@ -443,12 +443,15 @@ function renderHosts() {
           const t = terms.get(key);
           return h('div', {
             class: 'sess' + (t ? ' open' : '') + (activeTerm && activeTerm.key === key ? ' active' : ''),
-            title: `${s.cmd || 'terminal'}\n${s.cwd}\nid ${s.id} · ${s.state}${s.exit_code != null ? ' (exit ' + s.exit_code + ')' : ''}`,
-            onclick: () => openTerm(x.name, s.id, s),
+            title: s.state === 'hidden'
+              ? `Hidden: process ${s.holder_pid} is still running "${s.cmd}", but its ccdeck entry was deleted or replaced, so it can't be shown. Right-click › Stop to end it.`
+              : `${s.cmd || 'terminal'}\n${s.cwd}\nid ${s.id} · ${s.state}${s.exit_code != null ? ' (exit ' + s.exit_code + ')' : ''}` +
+                (s.conv_open ? `\n⚠ this Claude conversation is open in ${s.conv_open} processes: they all write to it` : ''),
+            onclick: () => s.state === 'hidden' ? toast('That process can\'t be shown: right-click › Stop to end it', true) : openTerm(x.name, s.id, s),
             oncontextmenu: (e) => ctxmenu(e, sessMenu(x.name, s)),
           },
             h('span', { class: 'dot ' + s.state }),
-            h('span', { class: 'name' }, s.name || s.id),
+            h('span', { class: 'name' }, (s.conv_open ? '⚠ ' : '') + (s.state === 'hidden' ? `hidden · ${s.name || s.sid} (pid ${s.holder_pid})` : s.name || s.id)),
             h('span', { class: 'cmd' }, s.cmd || 'terminal'),
             h('span', { class: 'btns' },
               h('button', { title: 'Rename', onclick: (e) => { e.stopPropagation(); renameSession(x.name, s); } }, '✎'),
@@ -462,6 +465,7 @@ function renderHosts() {
   }
 }
 function sessMenu(host, s) {
+  if (s.state === 'hidden') return [['Stop this process', () => killSession(host, s)]];
   return [
     ['Open', () => openTerm(host, s.id, s)],
     ['Rename…', () => renameSession(host, s)],
@@ -479,7 +483,9 @@ async function renameSession(host, s) {
   listSessions(host);
 }
 async function killSession(host, s) {
-  if (s.state === 'running' && !(await confirmBox(`Kill "${s.name}" on ${host}? The process will be terminated.`, 'Kill'))) return;
+  if ((s.state === 'running' || s.state === 'hidden') && !(await confirmBox(
+    s.state === 'hidden' ? `Stop hidden process ${s.holder_pid} on ${host}? It is running "${s.cmd}". Anything it is doing stops.`
+      : `Kill "${s.name}" on ${host}? The process will be terminated.`, 'Kill'))) return;
   const t = terms.get(host + '/' + s.id);
   if (t) t.close(false);
   await server.rpc(host, 'remove', { id: s.id }).catch((e) => toast(e.message, true));
