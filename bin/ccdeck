@@ -152,7 +152,7 @@ release() {
   local v="${1:-}"; [[ "$v" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "usage: ccdeck release vX.Y.Z" >&2; exit 1; }
   [ -z "$(git status --porcelain --untracked-files=no)" ] || { echo "commit your changes first" >&2; exit 1; }
   "$NODE" -e 'const f=process.argv[1],p=require(f);p.version=process.argv[2];require("fs").writeFileSync(f,JSON.stringify(p,null,2)+"\n")' "$ROOT/package.json" "${v#v}"
-  git commit -qm "Release $v" package.json
+  git diff --quiet package.json || git commit -qm "Release $v" package.json
   git tag -a "$v" -m "ccdeck $v"
   git push -q origin HEAD "$v"
   if command -v gh >/dev/null; then gh release create "$v" --generate-notes --title "ccdeck $v" >/dev/null && echo "released $v"; else echo "tagged and pushed $v"; fi
