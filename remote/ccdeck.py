@@ -1251,6 +1251,9 @@ class Mux:
             s.connect(sock_path(sid))
         except OSError:
             s.close()
+            if "@" in sid:
+                raise RuntimeError("this is a hidden process: ccdeck lost its connection point, so it can't be shown. "
+                                   "Close this tab; right-click it in the sidebar to stop it")
             raise RuntimeError("session %s is not running" % sid)
         with self.lock:
             old = self.chans.pop(ch, None)

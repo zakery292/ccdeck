@@ -839,6 +839,7 @@ function onFrame(buf) {
 }
 
 function openTerm(host, id, meta, activate = true) {
+  if (String(id).includes("@")) return toast("That is a hidden process and can't be shown: right-click it in the sidebar › Stop this process", true, 8000);
   const key = host + '/' + id;
   let t = terms.get(key);
   if (!t) {
@@ -1321,7 +1322,7 @@ function boot() {
     await refreshHosts().catch((e) => toast(e.message, true));
     if (!restored) {
       restored = true;
-      for (const t of ui.terms) if (hosts.has(t.host)) openTerm(t.host, t.id, null, false);
+      for (const t of ui.terms) if (hosts.has(t.host) && !t.id.includes("@")) openTerm(t.host, t.id, null, false);
       const a = terms.get(ui.activeTerm) || [...terms.values()][0];
       if (a) activateTerm(a);
       updateEmpty();
