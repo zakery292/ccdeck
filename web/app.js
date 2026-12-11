@@ -443,18 +443,21 @@ function renderHosts() {
           const t = terms.get(key);
           return h('div', {
             class: 'sess' + (t ? ' open' : '') + (activeTerm && activeTerm.key === key ? ' active' : ''),
-            title: `${s.cmd || 'shell'}\n${s.cwd}\nid ${s.id} · ${s.state}${s.exit_code != null ? ' (exit ' + s.exit_code + ')' : ''}`,
+            title: `${s.cmd || 'terminal'}\n${s.cwd}\nid ${s.id} · ${s.state}${s.exit_code != null ? ' (exit ' + s.exit_code + ')' : ''}`,
             onclick: () => openTerm(x.name, s.id, s),
             oncontextmenu: (e) => ctxmenu(e, sessMenu(x.name, s)),
           },
             h('span', { class: 'dot ' + s.state }),
             h('span', { class: 'name' }, s.name || s.id),
-            h('span', { class: 'cmd' }, s.cmd || 'shell'),
+            h('span', { class: 'cmd' }, s.cmd || 'terminal'),
             h('span', { class: 'btns' },
               h('button', { title: 'Rename', onclick: (e) => { e.stopPropagation(); renameSession(x.name, s); } }, '✎'),
               h('button', { title: s.state === 'running' ? 'Kill session' : 'Remove', onclick: (e) => { e.stopPropagation(); killSession(x.name, s); } }, '✕')));
         }),
-        x.state === 'up' ? h('div', { class: 'newsess', onclick: () => newSession(x.name) }, '＋ new session') : null,
+        x.state === 'up' ? h('div', { class: 'newsess' },
+          h('span', { onclick: () => newSession(x.name), title: 'New Claude / Codex / terminal session (Ctrl+Shift+N)' }, '＋ new session'),
+          h('span', { onclick: () => newSession(x.name, null, 'codex'), title: 'New Codex session' }, '＋ codex'),
+          h('span', { onclick: () => newTerminal(x.name), title: 'Plain terminal in the current folder (Ctrl+Shift+`)' }, '＋ terminal')) : null,
       ]));
   }
 }
@@ -464,7 +467,8 @@ function sessMenu(host, s) {
     ['Rename…', () => renameSession(host, s)],
     ['Show folder in explorer', () => setExplorer(host, s.cwd)],
     ['New session here…', () => newSession(host, s.cwd)],
-    ...(s.state === 'lost' ? [[s.claude_session ? 'Resume (claude --resume)' : 'Restart', () => reviveSessions(host, [s], true)]] : []),
+    ['New terminal here', () => newTerminal(host, s.cwd)],
+    ...(s.state === 'lost' ? [[s.claude_session ? 'Resume (claude --resume)' : s.codex_session ? 'Resume (codex resume)' : 'Restart', () => reviveSessions(host, [s], true)]] : []),
     '-', [s.state === 'running' ? 'Kill session' : 'Remove', () => killSession(host, s)],
   ];
 }
@@ -486,29 +490,46 @@ const CMD_CHIPS = [
   { label: 'claude', value: 'claude' },
   { label: 'claude --continue', value: 'claude --continue' },
   { label: 'claude --resume', value: 'claude --resume' },
-  { label: 'shell', value: '' },
+  { label: 'codex', value: 'codex' },
+  { label: 'codex resume --last', value: 'codex resume --last' },
+  { label: 'terminal', value: '' },
 ];
 const sq = (p) => "'" + p.replace(/'/g, "'\\''") + "'";
 const isClaude = (cmd) => /^\s*claude(\s|$)/.test(cmd || '');
+const isAgent = (cmd) => /^\s*(claude|codex)(\s|$)/.test(cmd || '');  // both take --add-dir
 // workspace folders on `host` that Claude wouldn't already see from `cwd`
 function extraDirs(host, cwd) {
   return workspace().filter((w) => w.host === host && !within(w.path, cwd) && !within(cwd, w.path)).map((w) => w.path);
 }
-async function newSession(host, cwd) {
+function defaultTarget(host, cwd) {
   const loc = targetLoc();
   if (!host) host = activeTerm?.host || loc?.host || [...hosts.keys()][0];
   const x = hosts.get(host);
   if (!cwd) cwd = (loc && loc.host === host && loc.dir) || (activeTerm?.host === host && activeTerm.meta?.cwd) || x?.info?.home || '~';
+  return { host, cwd };
+}
+// A plain terminal (login shell) in one click: in the given folder, else where you're working.
+function newTerminal(host, cwd) {
+  ({ host, cwd } = defaultTarget(host, cwd));
+  if (!host) return toast('Add a host first', true);
+  const base = cwd.replace(/\/+$/, '').split('/').pop() || cwd;
+  return startSession({ host, cwd, cmd: '', name: 'terminal · ' + base, addDirs: false });
+}
+async function newSession(host, cwd, cmd = 'claude') {
+  ({ host, cwd } = defaultTarget(host, cwd));
   const r = await modal('New session', [
     { key: 'host', label: 'Host', type: 'select', value: host, options: [...hosts.keys()] },
     { key: 'cwd', label: 'Working directory — click folders to browse', type: 'dir', hostKey: 'host', value: cwd },
-    { key: 'cmd', label: 'Command', value: 'claude', chips: CMD_CHIPS, hint: 'Empty = plain login shell. Runs in a login shell, so PATH/nvm from your rc files apply.' },
+    { key: 'cmd', label: 'Command', value: cmd, chips: CMD_CHIPS, hint: 'Empty = plain terminal (login shell). Runs in a login shell, so PATH/nvm from your rc files apply.' },
     { key: 'name', label: 'Name (optional)', value: '', placeholder: 'defaults to the folder name' },
-    { key: 'addDirs', type: 'check', value: true, label: 'Give Claude access to the other workspace folders on this host',
+    { key: 'addDirs', type: 'check', value: true, label: 'Give Claude / Codex access to the other workspace folders on this host',
       hint: 'Adds --add-dir for each workspace folder on the same host. Folders on other hosts can\'t be reached from this session.' },
   ], 'Start');
   if (!r) return;
-  const dirs = r.addDirs && isClaude(r.cmd) ? extraDirs(r.host, r.cwd) : [];
+  return startSession(r);
+}
+async function startSession(r) {
+  const dirs = r.addDirs && isAgent(r.cmd) ? extraDirs(r.host, r.cwd) : [];
   if (dirs.length) r.cmd = r.cmd.trim() + ' --add-dir ' + dirs.map(sq).join(' ');
   try {
     const t0 = toast(`Starting on ${r.host}…`);
@@ -614,7 +635,7 @@ class TermTab {
       e.preventDefault();
       return false;
     }
-    if (e.ctrlKey && e.shiftKey && (k === 'n' || k === 'w')) return false; // app shortcuts
+    if (e.ctrlKey && e.shiftKey && (k === 'n' || k === 'w' || e.code === 'Backquote')) return false; // app shortcuts
     if (e.altKey && /^[1-9]$/.test(e.key)) return false;
     return true;
   }
@@ -947,6 +968,7 @@ async function renderTree() {
       },
       oncontextmenu: (e) => ctxmenu(e, [
         ['New session here…', () => newSession(w.host, w.path)],
+        ['New terminal here', () => newTerminal(w.host, w.path)],
         ['New file…', () => newFileIn(w.host, w.path)], ['New folder…', () => newDirIn(w.host, w.path)],
         ['Upload files here…', () => pickFiles((fs) => uploadTo(w.host, w.path, fs))],
         ['Paste path into terminal', () => activeTerm && activeTerm.term.paste(shq(w.path) + ' ')],
@@ -1024,7 +1046,7 @@ function nodeMenu(host, p, isDir, parent) {
   const items = [];
   if (!isDir) items.push(['Open', () => openPath(host, p)]);
   if (!isDir && viewKind(p)) items.push(['Open in editor', () => openFile(host, p)]);
-  if (isDir) items.push(['New session here…', () => newSession(host, p)], ['Add folder to workspace', () => addFolder(host, p)]);
+  if (isDir) items.push(['New session here…', () => newSession(host, p)], ['New terminal here', () => newTerminal(host, p)], ['Add folder to workspace', () => addFolder(host, p)]);
   items.push(
     ['Paste path into terminal', () => { if (activeTerm) { activeTerm.term.paste(shq(p) + ' '); activeTerm.term.focus(); } }],
     ['Copy path', () => navigator.clipboard.writeText(p)],
@@ -1211,6 +1233,7 @@ function setupDividers() {
 document.addEventListener('keydown', (e) => {
   const k = e.key.toLowerCase();
   if (e.ctrlKey && e.shiftKey && k === 'n') { e.preventDefault(); newSession(); }
+  else if (e.ctrlKey && e.shiftKey && e.code === 'Backquote') { e.preventDefault(); newTerminal(); }
   else if (e.ctrlKey && e.shiftKey && k === 'e') { e.preventDefault(); toggleEditor(); }
   else if (e.altKey && /^[1-9]$/.test(e.key)) {
     const t = [...terms.values()][+e.key - 1];

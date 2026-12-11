@@ -583,6 +583,110 @@ def track_claude(running):
                     x["claude_session"] = csid
 
 
+CODEX_ID_RE = re.compile(r"(?:thread-writer-locks/|rollout-[^/]*-)([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.(?:lock|jsonl)$")
+
+
+def codex_home():
+    return os.environ.get("CODEX_HOME") or os.path.expanduser("~/.codex")
+
+
+def proc_names():
+    """pid -> (ppid, short command name) for every process."""
+    out = {}
+    if os.path.isdir("/proc/self"):
+        for d in os.listdir("/proc"):
+            if d.isdigit():
+                try:
+                    with open("/proc/%s/stat" % d) as f:
+                        st = f.read()
+                    out[int(d)] = (int(st[st.rindex(")") + 2:].split()[1]), st[st.index("(") + 1:st.rindex(")")])
+                except (OSError, ValueError):
+                    pass
+        return out
+    import subprocess
+    try:
+        txt = subprocess.run(["/bin/ps", "-axo", "pid=,ppid=,comm="], capture_output=True, text=True, timeout=5).stdout
+    except Exception:
+        return out
+    for line in txt.splitlines():
+        parts = line.split(None, 2)
+        if len(parts) == 3 and parts[0].isdigit() and parts[1].isdigit():
+            out[int(parts[0])] = (int(parts[1]), os.path.basename(parts[2]))
+    return out
+
+
+def open_files(pids):
+    """Paths of the files the given processes hold open."""
+    paths = []
+    if os.path.isdir("/proc/self"):
+        for pid in pids:
+            try:
+                for fd in os.listdir("/proc/%d/fd" % pid):
+                    try:
+                        paths.append(os.readlink("/proc/%d/fd/%s" % (pid, fd)))
+                    except OSError:
+                        pass
+            except OSError:
+                pass
+        return paths
+    import subprocess
+    for lsof in ("/usr/sbin/lsof", "/usr/bin/lsof"):
+        if os.path.exists(lsof):
+            try:
+                txt = subprocess.run([lsof, "-nP", "-Fn", "-p", ",".join(map(str, pids))],
+                                     capture_output=True, text=True, timeout=10).stdout
+            except Exception:
+                return paths
+            return [l[1:] for l in txt.splitlines() if l.startswith("n")]
+    return paths
+
+
+def track_codex(running):
+    """Record which Codex conversation each running session is showing. Codex holds
+    ~/.codex/thread-writer-locks/<id>.lock open for the thread it is writing; stored as
+    meta codex_session so a lost session comes back with `codex resume <id>`."""
+    if not running:
+        return
+    procs = proc_names()
+    kids = {}
+    for pid, (pp, _) in procs.items():
+        kids.setdefault(pp, []).append(pid)
+    for m in running:
+        root = m.get("child_pid")
+        if not root:
+            continue
+        stack, cx = [root], []
+        while stack:
+            p = stack.pop()
+            if "codex" in procs.get(p, (0, ""))[1]:
+                cx.append(p)
+            stack.extend(kids.get(p, []))
+        if not cx:
+            continue
+        best = None
+        for path in open_files(cx):
+            mm = CODEX_ID_RE.search(path)
+            if mm:
+                try:
+                    t = os.path.getmtime(path)
+                except OSError:
+                    t = 0
+                if not best or t > best[1]:
+                    best = (mm.group(1), t)
+        if best and m.get("codex_session") != best[0]:
+            mt = read_meta(m["id"])
+            if mt:
+                mt["codex_session"] = best[0]
+                write_meta(m["id"], mt)
+            m["codex_session"] = best[0]
+
+
+def has_codex_rollout(csid):
+    import glob
+    return bool(glob.glob(os.path.join(glob.escape(codex_home()), "sessions", "**", "rollout-*-" + glob.escape(csid) + ".jsonl"),
+                          recursive=True))
+
+
 def list_sessions():
     out = []
     for fn in sorted(os.listdir(SDIR)):
@@ -601,10 +705,11 @@ def list_sessions():
         m["id"] = sid
         out.append(m)
     out.sort(key=lambda m: m.get("created", 0))
-    try:
-        track_claude([m for m in out if m.get("state") == "running"])
-    except Exception:
-        pass
+    for track in (track_claude, track_codex):
+        try:
+            track([m for m in out if m.get("state") == "running"])
+        except Exception:
+            pass
     return out
 
 
@@ -622,6 +727,8 @@ def resume_cmd(cmd, csid):
         argv = shlex.split(cmd or "")
     except ValueError:
         return cmd
+    if argv and argv[0] == "codex":
+        return codex_resume_cmd(argv, csid)
     if not argv or argv[0] != "claude":
         return cmd
     rest, i = [], 1
@@ -642,6 +749,29 @@ def resume_cmd(cmd, csid):
     return " ".join(shlex.quote(x) for x in head + rest)
 
 
+def codex_resume_cmd(argv, csid):
+    """`codex [resume ...] [opts]` -> `codex resume <csid> [opts]` (None: --last, the newest
+    conversation in this folder; "": start fresh)."""
+    rest = argv[1:]
+    if rest and rest[0] in ("resume", "fork"):
+        sub, rest, keep = rest[1:], [], False
+        i = 0
+        while i < len(sub):  # drop the session id / --last / --all / prompt, keep options
+            a = sub[i]
+            if a in ("--last", "--all"):
+                pass
+            elif a.startswith("-"):
+                rest.append(a)
+                if "=" not in a and i + 1 < len(sub) and not sub[i + 1].startswith("-") and a in (
+                        "-c", "--config", "-m", "--model", "-p", "--profile", "-s", "--sandbox", "-a",
+                        "--ask-for-approval", "-C", "--cd", "--add-dir", "--enable", "--disable", "-i", "--image"):
+                    rest.append(sub[i + 1])
+                    i += 1
+            i += 1
+    head = ["codex", "resume", csid] if csid else ["codex"] if csid == "" else ["codex", "resume", "--last"]
+    return " ".join(shlex.quote(x) for x in head + rest)
+
+
 def revive_session(sid):
     """Restart a session whose holder is gone (host rebooted), under the same id.
     Claude sessions come back with --resume of the conversation they were showing."""
@@ -654,9 +784,14 @@ def revive_session(sid):
         hp = m.get("holder_pid")
         if hp and holder_alive(m, sid):
             return m  # already alive
-        csid = m.get("claude_session")
-        if csid and not has_transcript(csid):
-            csid = ""  # Claude was open but nothing was said: nothing to resume
+        if (m.get("cmd") or "").split()[:1] == ["codex"]:
+            csid = m.get("codex_session")
+            if csid and not has_codex_rollout(csid):
+                csid = ""
+        else:
+            csid = m.get("claude_session")
+            if csid and not has_transcript(csid):
+                csid = ""  # Claude was open but nothing was said: nothing to resume
         m["run_cmd"] = resume_cmd(m.get("cmd") or "", csid)
         for k in ("holder_pid", "child_pid", "exit_code", "exited_at", "boot_id"):
             m.pop(k, None)
