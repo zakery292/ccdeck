@@ -33,7 +33,7 @@ function save() {
   saveTimer = setTimeout(() => {
     ui.terms = [...terms.values()].map((t) => ({ host: t.host, id: t.id }));
     ui.activeTerm = activeTerm ? activeTerm.key : null;
-    ui.files = [...files.values()].map((f) => ({ host: f.host, path: f.path }));
+    ui.files = [...files.values()].map((f) => ({ host: f.host, path: f.path, preview: !!f.preview }));
     ui.activeFile = activeFile ? activeFile.key : null;
     workspaces();
     localStorage.setItem(STORE_KEY, JSON.stringify(ui));
@@ -1192,9 +1192,12 @@ async function openFile(host, path, activate = true) {
       ]) },
       h('span', { class: 'label' }, basename(path)),
       h('span', { class: 'x', title: 'Close', onclick: (e) => { e.stopPropagation(); closeFile(f); } }, h('span', { class: 'xc' }, '×')));
-    model.onDidChangeContent(() => f.tab.classList.toggle('dirty', model.getAlternativeVersionId() !== f.savedVersion));
+    model.onDidChangeContent(() => {
+      f.tab.classList.toggle('dirty', model.getAlternativeVersionId() !== f.savedVersion);
+      if (f === activeFile && f.preview) mdRenderSoon();
+    });
     files.set(key, f);
-    $('#editor-tabs').append(f.tab);
+    $('#editor-tabs').insertBefore(f.tab, $('#editor-tabs .spacer'));
   }
   if (activate) activateFile(f);
   save();
@@ -1209,6 +1212,7 @@ function activateFile(f, focus = true) {
   if (f.view) editor.restoreViewState(f.view);
   if (focus) editor.focus();
   for (const x of files.values()) x.tab.classList.toggle('active', x === f);
+  mdSync();
   save();
 }
 async function saveFile(f, force = false) {
@@ -1246,16 +1250,126 @@ setInterval(async () => {
     }
   } catch {}
 }, 2500);
+// ------------------------------------------------------------------------- markdown preview
+// .md files get a Preview button: GitHub-style rendering with mermaid diagrams, live while you
+// (or Claude) edit. Libraries load on first use; mermaid (~5 MB) only when a doc has a diagram.
+const isMd = (p) => /\.(md|markdown|mdx)$/i.test(p);
+let mdLibs = null, mermaidLib = null, mdTimer = null, mdShown = null, mdSeq = 0;
+// UMD bundles would register with Monaco's AMD loader rather than window: run them with
+// define/module/exports shadowed so they fall back to setting the global.
+async function loadUmd(src) {
+  const r = await fetch(src);
+  if (!r.ok) throw new Error(`failed to load ${src}`);
+  new Function('define', 'module', 'exports', await r.text() + `\n//# sourceURL=${src}`)();
+}
+const loadMdLibs = () => mdLibs ||= Promise.all([loadUmd('/vendor/marked/marked.umd.js'), loadUmd('/vendor/dompurify/purify.min.js')])
+  .catch((e) => { mdLibs = null; throw e; });
+// mermaid is a plain browser bundle (no AMD), and its top-level var must land on window: script tag
+const loadScript = (src) => new Promise((res, rej) => document.head.append(h('script', { src, onload: res, onerror: () => rej(new Error(`failed to load ${src}`)) })));
+const loadMermaid = () => mermaidLib ||= loadScript('/vendor/mermaid/mermaid.min.js').then(() => {
+  mermaid.initialize({ startOnLoad: false, theme: 'dark', securityLevel: 'strict', fontFamily: getComputedStyle(document.body).fontFamily });
+}).catch((e) => { mermaidLib = null; throw e; });
+function resolveRel(base, rel) {
+  if (rel.startsWith('/')) return rel;
+  const parts = base.split('/');
+  for (const seg of rel.split('/')) {
+    if (seg === '..') parts.length > 1 && parts.pop();
+    else if (seg && seg !== '.') parts.push(seg);
+  }
+  return parts.join('/') || '/';
+}
+const slug = (t) => t.toLowerCase().trim().replace(/[^\w\- ]+/g, '').replace(/\s/g, '-');
+function mdSync() {
+  const f = activeFile, on = !!(f && isMd(f.path));
+  const btn = $('#md-btn');
+  btn.hidden = !on;
+  btn.textContent = on && f.preview ? 'Edit' : 'Preview';
+  btn.title = on && f.preview ? 'Back to the source' : 'Show the formatted document (mermaid diagrams included)';
+  const pane = $('#md-preview');
+  if (mdShown && mdShown !== f) mdShown.mdScroll = pane.scrollTop;
+  if (!on || !f.preview) { pane.hidden = true; mdShown = null; return; }
+  pane.hidden = false;
+  if (mdShown !== f) { mdShown = f; mdRender(f, true); }
+}
+function mdToggle() {
+  const f = activeFile;
+  if (!f || !isMd(f.path)) return;
+  f.preview = !f.preview;
+  mdSync();
+  if (!f.preview) editor.focus();
+  save();
+}
+function mdRenderSoon() { clearTimeout(mdTimer); mdTimer = setTimeout(() => activeFile?.preview && mdRender(activeFile), 300); }
+async function mdRender(f, restoreScroll = false) {
+  const pane = $('#md-preview'), seq = ++mdSeq;
+  try { await loadMdLibs(); } catch (e) { pane.textContent = e.message; return; }
+  const out = h('div', { class: 'md-body' });
+  out.innerHTML = DOMPurify.sanitize(marked.parse(f.model.getValue(), { gfm: true }));
+  const seen = {};
+  for (const el of out.querySelectorAll('h1,h2,h3,h4,h5,h6')) {
+    let id = slug(el.textContent); if (seen[id] != null) id += '-' + ++seen[id]; else seen[id] = 0;
+    el.id = id;
+  }
+  // diagrams: rendered off-screen first so a re-render never flashes the raw code
+  const blocks = [...out.querySelectorAll('pre > code.language-mermaid')];
+  if (blocks.length) {
+    try { await loadMermaid(); } catch (e) { toast(e.message, true); }
+    for (const [i, code] of blocks.entries()) {
+      const box = h('div', { class: 'md-mermaid' });
+      if (window.mermaid) {
+        try { box.innerHTML = (await mermaid.render(`mmd-${seq}-${i}`, code.textContent)).svg; }
+        catch (e) {
+          document.getElementById(`dmmd-${seq}-${i}`)?.remove(); // mermaid leaves its scratch element behind on errors
+          box.classList.add('bad'); box.append(h('div', {}, 'mermaid: ' + (e.message || e)), h('pre', {}, code.textContent));
+        }
+      }
+      code.parentElement.replaceWith(box);
+    }
+  }
+  // images next to the doc live on the session's host: fetch them over the connection
+  f.mdImgs ||= new Map();
+  await Promise.all([...out.querySelectorAll('img[src]')].map(async (img) => {
+    const src = img.getAttribute('src');
+    if (/^(https?:|data:|blob:)/i.test(src)) return;
+    const p = resolveRel(dirname(f.path), decodeURIComponent(src.split(/[?#]/)[0]));
+    if (!f.mdImgs.has(p)) {
+      try {
+        const r = await server.rpc(f.host, 'readb64', { path: p });
+        const bytes = Uint8Array.from(atob(r.b64), (c) => c.charCodeAt(0));
+        f.mdImgs.set(p, URL.createObjectURL(new Blob([bytes], { type: MIME_BY_EXT[p.split('.').pop().toLowerCase()] || '' })));
+      } catch { f.mdImgs.set(p, ''); }
+    }
+    img.src = f.mdImgs.get(p) || '';
+    if (!img.src) img.alt = `[missing image: ${src}]`;
+  }));
+  if (seq !== mdSeq || mdShown !== f) return; // a newer render or another file took over
+  const top = restoreScroll ? f.mdScroll || 0 : pane.scrollTop;
+  pane.replaceChildren(out);
+  pane.scrollTop = top;
+}
+function mdClick(e) {
+  const a = e.target.closest('a[href]');
+  if (!a || !activeFile) return;
+  e.preventDefault();
+  const href = a.getAttribute('href'), f = activeFile;
+  if (href.startsWith('#')) return $('#md-preview').querySelector(`[id="${CSS.escape(decodeURIComponent(href.slice(1)))}"]`)?.scrollIntoView();
+  if (/^(https?:|mailto:)/i.test(href)) return window.open(href, '_blank', 'noopener');
+  if (/^file:/i.test(href)) return openUri(f.host, href);
+  if (/^[a-z][\w+.-]*:/i.test(href)) return;
+  openPath(f.host, resolveRel(dirname(f.path), decodeURIComponent(href.split(/[?#]/)[0])));
+}
+
 async function closeFile(f) {
   if (f.tab.classList.contains('dirty') && !(await confirmBox(`Discard unsaved changes to ${basename(f.path)}?`, 'Discard'))) return;
   f.model.dispose();
+  for (const u of f.mdImgs?.values() || []) URL.revokeObjectURL(u);
   f.tab.remove();
   files.delete(f.key);
   if (activeFile === f) {
     activeFile = null;
     const n = [...files.values()].pop();
     if (n) activateFile(n);
-    else { editor.setModel(null); $('#main').classList.add('no-editor'); }
+    else { editor.setModel(null); $('#main').classList.add('no-editor'); mdSync(); }
   }
   save();
 }
@@ -1304,6 +1418,9 @@ document.addEventListener('keydown', (e) => {
 
 // ------------------------------------------------------------------------- boot
 function boot() {
+  $('#editor-tabs').append(h('span', { class: 'spacer' }),
+    h('button', { class: 'tb-btn', id: 'md-btn', hidden: true, onclick: () => mdToggle() }, 'Preview'));
+  $('#editor-host').append(h('div', { id: 'md-preview', hidden: true, onclick: mdClick }));
   const tabs = $('#term-tabs');
   tabs.append(h('span', { class: 'spacer' }),
     h('button', { class: 'tb-btn', title: 'Send image/file to the active session', onclick: () => activeTerm && pickFiles((fs) => activeTerm.sendFiles(fs)) }, 'Attach…'),
@@ -1328,7 +1445,7 @@ function boot() {
       updateEmpty();
       renderTree();
       const fl = ui.files.slice(); const af = ui.activeFile;
-      for (const f of fl) await openFile(f.host, f.path, false).catch(() => {});
+      for (const f of fl) { const o = await openFile(f.host, f.path, false).catch(() => {}); if (o && f.preview && isMd(o.path)) o.preview = true; }
       const fa = files.get(af) || [...files.values()][0];
       if (fa) activateFile(fa, false);
       focusTerm();

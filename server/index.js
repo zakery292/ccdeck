@@ -378,6 +378,9 @@ const STATIC = [
   ['/vendor/xterm-links/', path.join(ROOT, 'node_modules/@xterm/addon-web-links/lib/')],
   ['/vendor/xterm-unicode/', path.join(ROOT, 'node_modules/@xterm/addon-unicode11/lib/')],
   ['/vendor/monaco/', path.join(ROOT, 'node_modules/monaco-editor/min/')],
+  ['/vendor/marked/', path.join(ROOT, 'node_modules/marked/lib/')],
+  ['/vendor/dompurify/', path.join(ROOT, 'node_modules/dompurify/dist/')],
+  ['/vendor/mermaid/', path.join(ROOT, 'node_modules/mermaid/dist/')],
   ['/', path.join(ROOT, 'web/')],
 ];
 

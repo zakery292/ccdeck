@@ -176,3 +176,32 @@ kbd { font: 11px var(--mono); background: var(--bg3); border: 1px solid var(--li
 #st-update + #st-right, #st-update + #st-install { margin-left: 0; }
 #st-install + #st-update { margin-left: 6px; }
 .term-sized { position: absolute; bottom: 6px; right: 16px; z-index: 5; padding: 2px 8px; border-radius: 4px; font-size: 11px; color: var(--dim); background: var(--bg3); border: 1px solid var(--line); pointer-events: none; }
+
+/* markdown preview */
+#md-btn[hidden] { display: none; }
+#md-btn:not([hidden]) { color: var(--accent); }
+#md-preview { position: absolute; inset: 0; z-index: 5; overflow: auto; background: var(--bg); }
+#md-preview[hidden] { display: none; }
+.md-body { max-width: 900px; margin: 0 auto; padding: 24px 32px 80px; font-size: 14px; line-height: 1.6; user-select: text; }
+.md-body > :first-child { margin-top: 0; }
+.md-body h1, .md-body h2 { border-bottom: 1px solid var(--line); padding-bottom: .3em; }
+.md-body h1 { font-size: 1.9em; } .md-body h2 { font-size: 1.45em; } .md-body h3 { font-size: 1.2em; }
+.md-body h1, .md-body h2, .md-body h3, .md-body h4 { margin: 1.4em 0 .6em; line-height: 1.25; }
+.md-body a { color: #6cb6ff; text-decoration: none; cursor: pointer; }
+.md-body a:hover { text-decoration: underline; }
+.md-body code { font: 0.88em var(--mono); background: var(--bg3); padding: .15em .4em; border-radius: 4px; }
+.md-body pre { background: var(--bg2); border: 1px solid var(--line); border-radius: 6px; padding: 12px 14px; overflow: auto; }
+.md-body pre code { background: none; padding: 0; font-size: 12.5px; }
+.md-body blockquote { margin: 0 0 1em; padding: 0 1em; color: var(--dim); border-left: 3px solid var(--line); }
+.md-body table { border-collapse: collapse; margin: 0 0 1em; display: block; overflow: auto; }
+.md-body th, .md-body td { border: 1px solid var(--line); padding: 5px 12px; }
+.md-body tr:nth-child(2n) { background: var(--bg2); }
+.md-body img { max-width: 100%; }
+.md-body hr { border: 0; border-top: 1px solid var(--line); margin: 1.5em 0; }
+.md-body ul, .md-body ol { padding-left: 2em; }
+.md-body input[type=checkbox] { margin: 0 .4em 0 -1.4em; vertical-align: middle; }
+.md-body li:has(> input[type=checkbox]) { list-style: none; }
+.md-mermaid { margin: 0 0 1em; text-align: center; overflow: auto; }
+.md-mermaid svg { max-width: 100%; height: auto; }
+.md-mermaid.bad { text-align: left; color: var(--bad); border: 1px solid var(--bad); border-radius: 6px; padding: 8px 12px; }
+.md-mermaid.bad pre { color: var(--fg); }
