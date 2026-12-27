@@ -135,6 +135,7 @@ update() {
   [ -n "$tag" ] || { echo "no releases yet"; return; }
   if git merge-base --is-ancestor "$tag" HEAD; then echo "up to date ($(git describe --tags --always))"; return; fi
   [ "${1:-}" = --check ] && { echo "update available: $tag (running $(git describe --tags --always))"; return; }
+  git checkout -q -- package-lock.json 2>/dev/null || true  # npm install rewrites it; not a real local change
   [ -z "$(git status --porcelain --untracked-files=no)" ] || { echo "ccdeck: local changes in $ROOT; not updating" >&2; exit 1; }
   git merge-base --is-ancestor HEAD "$tag" || { echo "ccdeck: this checkout has commits that are not in $tag; not updating" >&2; exit 1; }
   local lock; lock="$(git rev-parse HEAD:package-lock.json 2>/dev/null || true)"
@@ -151,8 +152,8 @@ release() {
   cd "$ROOT"
   local v="${1:-}"; [[ "$v" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "usage: ccdeck release vX.Y.Z" >&2; exit 1; }
   [ -z "$(git status --porcelain --untracked-files=no)" ] || { echo "commit your changes first" >&2; exit 1; }
-  "$NODE" -e 'const f=process.argv[1],p=require(f);p.version=process.argv[2];require("fs").writeFileSync(f,JSON.stringify(p,null,2)+"\n")' "$ROOT/package.json" "${v#v}"
-  git diff --quiet package.json || git commit -qm "Release $v" package.json
+  "$NODE" -e 'const fs=require("fs");for(const f of process.argv.slice(2,4)){const p=JSON.parse(fs.readFileSync(f,"utf8"));p.version=process.argv[4];if(p.packages&&p.packages[""])p.packages[""].version=process.argv[4];fs.writeFileSync(f,JSON.stringify(p,null,2)+"\n")}' "$ROOT/package.json" "$ROOT/package-lock.json" "${v#v}"
+  git diff --quiet package.json package-lock.json || git commit -qm "Release $v" package.json package-lock.json
   git tag -a "$v" -m "ccdeck $v"
   git push -q origin HEAD "$v"
   if command -v gh >/dev/null; then gh release create "$v" --generate-notes --title "ccdeck $v" >/dev/null && echo "released $v"; else echo "tagged and pushed $v"; fi

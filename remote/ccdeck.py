@@ -9,6 +9,11 @@ Single file, stdlib only, Python 3.8+ (macOS system python 3.9 included).
   ccdeck.py new [cwd] [cmd]  start a session (default cmd: claude)
   ccdeck.py attach <id>      plain attach from a terminal (Ctrl-\\ to detach)
   ccdeck.py rm <id>...       kill + remove sessions
+  ccdeck.py revive-all       restart every session the last reboot killed (run at boot)
+  ccdeck.py boot-hook [install|remove|status]
+                             the at-boot revive-all hook (cron @reboot on Linux, a login
+                             LaunchAgent on macOS); the mux installs it on every connect
+                             unless ~/.ccdeck/no-boot-revive exists
 
 Each session is one fully-detached "holder" process (setsid + double fork, stdio on
 /dev/null). It owns the PTY, always drains it into a ring buffer, and serves clients on
@@ -29,6 +34,7 @@ import fcntl
 import json
 import os
 import pty
+import pwd
 import re
 import traceback
 import select
@@ -38,6 +44,7 @@ import signal
 import socket
 import stat
 import struct
+import subprocess
 import sys
 import termios
 import threading
@@ -1362,10 +1369,117 @@ def cli_attach(sid):
         print("\n[ccdeck: detached]")
 
 
+
+# ----------------------------------------------------------------------------- boot revive
+# After a reboot every holder is gone. The client revives lost sessions when it connects, but
+# that needs a window open; this brings them back at boot on their own.
+BOOT_TAG = "# ccdeck-boot-revive"
+LAUNCHD_LABEL = "dev.ccdeck.revive"
+
+
+def boot_script_path():
+    """The script path the boot hook should run: the stable ~/.ccdeck/ccdeck.py link on hosts the
+    client deploys to (the versioned file underneath changes on every upgrade), else this file."""
+    here = os.path.abspath(__file__)
+    link = os.path.join(BASE, "ccdeck.py")
+    if os.path.dirname(here) == os.path.join(BASE, "bin") and os.path.exists(link):
+        return link
+    return here
+
+
+def revive_all():
+    ensure_dirs()
+    # cron / launchd give a bare environment: the holder runs $SHELL -l -i, so make that the
+    # user's real login shell (it sets PATH the usual way)
+    try:
+        pw = pwd.getpwuid(os.getuid())
+        os.environ["SHELL"] = pw.pw_shell or "/bin/sh"
+        os.environ.setdefault("HOME", pw.pw_dir)
+        os.environ.setdefault("USER", pw.pw_name)
+        os.environ.setdefault("LOGNAME", pw.pw_name)
+    except KeyError:
+        pass
+    default_locale(os.environ)
+    stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+    for m in list_sessions():
+        if m.get("state") != "lost" or m.get("exited_at"):
+            continue  # alive, hidden, or its program had already ended before the reboot
+        try:
+            revive_session(m["id"])
+            print("%s revived %s (%s) in %s" % (stamp, m["id"], m.get("name"), m.get("cwd")), flush=True)
+        except Exception as e:
+            print("%s could not revive %s (%s): %s" % (stamp, m["id"], m.get("name"), e), flush=True)
+
+
+def _crontab():
+    if not shutil.which("crontab"):
+        return None
+    r = subprocess.run(["crontab", "-l"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, universal_newlines=True)
+    return r.stdout if r.returncode == 0 else ""
+
+
+def boot_hook(action="install"):
+    """Idempotent. Linux: a tagged @reboot line in the user's crontab (other lines untouched).
+    macOS: a LaunchAgent that runs at login (Claude's credentials live in the login keychain,
+    which is locked until then)."""
+    ensure_dirs()
+    log = os.path.join(BASE, "boot.log")
+    run = [sys.executable, boot_script_path(), "revive-all"]
+    if sys.platform == "darwin":
+        plist = os.path.expanduser("~/Library/LaunchAgents/%s.plist" % LAUNCHD_LABEL)
+        if action == "status":
+            return "installed" if os.path.exists(plist) else "not installed"
+        if action == "remove":
+            if os.path.exists(plist):
+                os.unlink(plist)
+            return "removed"
+        args = "".join("<string>%s</string>" % a.replace("&", "&amp;").replace("<", "&lt;") for a in run)
+        body = ('<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" '
+                '"http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n<plist version="1.0"><dict>'
+                '<key>Label</key><string>%s</string><key>ProgramArguments</key><array>%s</array>'
+                '<key>RunAtLoad</key><true/><key>StandardOutPath</key><string>%s</string>'
+                '<key>StandardErrorPath</key><string>%s</string></dict></plist>\n') % (LAUNCHD_LABEL, args, log, log)
+        try:
+            with open(plist) as f:
+                if f.read() == body:
+                    return "installed"
+        except OSError:
+            pass
+        os.makedirs(os.path.dirname(plist), exist_ok=True)
+        with open(plist, "w") as f:
+            f.write(body)
+        return "installed"  # launchd reads it at the next login; nothing to load now
+    tab = _crontab()
+    if tab is None:
+        return "no crontab on this host"
+    keep = [l for l in tab.splitlines() if BOOT_TAG not in l]
+    if action == "status":
+        return "installed" if len(keep) != len(tab.splitlines()) else "not installed"
+    line = "@reboot sleep 15; %s >>%s 2>&1 %s" % (" ".join(shlex.quote(a) for a in run), shlex.quote(log), BOOT_TAG)
+    new = keep + ([line] if action == "install" else [])
+    if new == tab.splitlines():
+        return "installed" if action == "install" else "removed"
+    r = subprocess.run(["crontab", "-"], input="\n".join(new) + "\n", universal_newlines=True,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    if r.returncode:
+        return "crontab failed: " + r.stderr.strip()
+    return "installed" if action == "install" else "removed"
+
+
+def ensure_boot_hook():
+    if os.path.exists(os.path.join(BASE, "no-boot-revive")):
+        return
+    try:
+        boot_hook("install")
+    except Exception:
+        pass
+
+
 def main():
     args = sys.argv[1:]
     cmd = args[0] if args else "ls"
     if cmd == "mux":
+        threading.Thread(target=ensure_boot_hook, daemon=True).start()
         Mux().run()
     elif cmd == "holder-bg":
         if os.fork() == 0:
@@ -1387,6 +1501,10 @@ def main():
     elif cmd == "rm":
         for sid in args[1:]:
             remove_session(sid)
+    elif cmd == "revive-all":
+        revive_all()
+    elif cmd == "boot-hook":
+        print(boot_hook(args[1] if len(args) > 1 else "install"))
     elif cmd == "version":
         print(VERSION, PROTO)
     else:

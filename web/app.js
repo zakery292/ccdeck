@@ -1463,6 +1463,7 @@ boot();
 // The server checks GitHub for a newer release tag; updating restarts only the local server,
 // sessions keep running in their holders, and the page reloads onto the new version.
 let updating = false;
+let pageVer = null; // the server version this page was loaded from
 function showVersion(v) {
   const right = $('#st-right');
   if (right) right.title = `ccdeck ${v.current}` + (v.latest ? ` · latest release ${v.latest}` : '');
@@ -1484,6 +1485,16 @@ server.onOpen.push(async () => {
   try {
     const v = await server.call({ t: 'version' });
     if (updating && v.current) { location.reload(); return; }  // server came back after the update
+    // the server was updated from elsewhere (CLI, another window): this page is old code,
+    // so reload onto the new one, unless that would lose unsaved edits
+    if (pageVer && v.current && v.current !== pageVer) {
+      if (![...files.values()].some((f) => f.tab.classList.contains('dirty'))) { location.reload(); return; }
+      $('#st-update')?.remove();
+      $('#status').insertBefore(h('button', { id: 'st-update', class: 'primary', title: 'Save your edits first; reloading drops unsaved changes',
+        onclick: () => location.reload() }, `Reload for ${v.current}`), $('#st-right'));
+      return;
+    }
+    pageVer ||= v.current;
     showVersion(v);
   } catch {}
 });
