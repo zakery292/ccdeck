@@ -1424,7 +1424,9 @@ def boot_hook(action="install"):
     which is locked until then)."""
     ensure_dirs()
     log = os.path.join(BASE, "boot.log")
-    run = [sys.executable, boot_script_path(), "revive-all"]
+    # /usr/bin/python3 outlives Homebrew/pyenv upgrades that would strand a versioned sys.executable
+    py = "/usr/bin/python3" if os.access("/usr/bin/python3", os.X_OK) else sys.executable
+    run = [py, boot_script_path(), "revive-all"]
     if sys.platform == "darwin":
         plist = os.path.expanduser("~/Library/LaunchAgents/%s.plist" % LAUNCHD_LABEL)
         if action == "status":
