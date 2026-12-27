@@ -449,6 +449,25 @@ function renderHosts() {
                 (s.conv_open ? `\n⚠ this Claude conversation is open in ${s.conv_open} processes: they all write to it` : ''),
             onclick: () => s.state === 'hidden' ? toast('That process can\'t be shown: right-click › Stop to end it', true) : openTerm(x.name, s.id, s),
             oncontextmenu: (e) => ctxmenu(e, sessMenu(x.name, s)),
+            // drag to reorder; the order is saved on the host, so every window shows it
+            draggable: s.state === 'hidden' ? null : 'true',
+            ondragstart: (e) => { sessDrag = { host: x.name, id: s.id }; e.dataTransfer.effectAllowed = 'move'; e.dataTransfer.setData('application/x-ccdeck-sess', s.id); },
+            ondragend: () => { sessDrag = null; clearDropMarks(); },
+            ondragover: (e) => {
+              if (!sessDrag || sessDrag.host !== x.name || sessDrag.id === s.id) return;
+              e.preventDefault(); e.dataTransfer.dropEffect = 'move';
+              const r = e.currentTarget.getBoundingClientRect(), after = e.clientY > r.top + r.height / 2;
+              clearDropMarks(); e.currentTarget.classList.add(after ? 'drop-after' : 'drop-before');
+            },
+            ondragleave: (e) => e.currentTarget.classList.remove('drop-before', 'drop-after'),
+            ondrop: (e) => {
+              if (!sessDrag || sessDrag.host !== x.name) return;
+              e.preventDefault();
+              const after = e.currentTarget.classList.contains('drop-after');
+              clearDropMarks();
+              moveSession(x.name, sessDrag.id, s.id, after);
+              sessDrag = null;
+            },
           },
             h('span', { class: 'dot ' + s.state }),
             h('span', { class: 'name' }, (s.conv_open ? '⚠ ' : '') + (s.state === 'hidden' ? `hidden · ${s.name || s.sid} (pid ${s.holder_pid})` : s.name || s.id)),
@@ -464,11 +483,30 @@ function renderHosts() {
       ]));
   }
 }
+let sessDrag = null;
+const clearDropMarks = () => document.querySelectorAll('.sess.drop-before, .sess.drop-after').forEach((el) => el.classList.remove('drop-before', 'drop-after'));
+// place session `id` before/after `target` (or shift it by `delta`), then save the order on the host
+async function moveSession(host, id, target, after, delta) {
+  const x = hosts.get(host);
+  if (!x) return;
+  const list = x.sessions.filter((s) => s.state !== 'hidden');
+  const from = list.findIndex((s) => s.id === id);
+  if (from < 0) return;
+  const [m] = list.splice(from, 1);
+  let to = delta != null ? Math.max(0, Math.min(list.length, from + delta)) : list.findIndex((s) => s.id === target) + (after ? 1 : 0);
+  list.splice(to, 0, m);
+  x.sessions = [...list, ...x.sessions.filter((s) => s.state === 'hidden')];
+  renderHosts();
+  try { await server.rpc(host, 'reorder', { ids: list.map((s) => s.id) }); }
+  catch (e) { toast('Could not save the order: ' + e.message, true); listSessions(host); }
+}
 function sessMenu(host, s) {
   if (s.state === 'hidden') return [['Stop this process', () => killSession(host, s)]];
   return [
     ['Open', () => openTerm(host, s.id, s)],
     ['Rename…', () => renameSession(host, s)],
+    ['Move up', () => moveSession(host, s.id, null, false, -1)],
+    ['Move down', () => moveSession(host, s.id, null, false, 1)],
     ['Show folder in explorer', () => setExplorer(host, s.cwd)],
     ['New session here…', () => newSession(host, s.cwd)],
     ['New terminal here', () => newTerminal(host, s.cwd)],

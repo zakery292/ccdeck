@@ -876,6 +876,25 @@ def sync_keep():
             os.replace(tmp, keep_path(sid))
 
 
+ORDER_FILE = os.path.join(BASE, "order.json")  # sidebar order, shared by every client of this host
+
+
+def read_order():
+    try:
+        with open(ORDER_FILE) as f:
+            o = json.load(f)
+        return [x for x in o if isinstance(x, str)] if isinstance(o, list) else []
+    except Exception:
+        return []
+
+
+def write_order(ids):
+    tmp = ORDER_FILE + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump([x for x in ids if isinstance(x, str) and os.path.exists(meta_path(x))], f)
+    os.replace(tmp, ORDER_FILE)
+
+
 def list_sessions():
     try:
         sync_keep()
@@ -897,7 +916,8 @@ def list_sessions():
             write_meta(sid, m)
         m["id"] = sid
         out.append(m)
-    out.sort(key=lambda m: m.get("created", 0))
+    order = {sid: i for i, sid in enumerate(read_order())}
+    out.sort(key=lambda m: (order.get(m["id"], len(order)), m.get("created", 0)))  # new ones go last
     for track in (track_claude, track_codex):
         try:
             track([m for m in out if m.get("state") == "running"])
@@ -1181,6 +1201,9 @@ def rpc_dispatch(req, mux):
         return revive_session(a["id"])
     if op == "remove":
         return remove_session(a["id"])
+    if op == "reorder":
+        write_order(a["ids"])
+        return True
     if op == "rename":
         m = read_meta(a["id"])
         if not m:
