@@ -336,7 +336,10 @@ class Holder:
     def _run(self):
         signal.signal(signal.SIGHUP, signal.SIG_IGN)
         signal.signal(signal.SIGPIPE, signal.SIG_IGN)
-        signal.signal(signal.SIGTERM, lambda *a: self.kill_and_exit())
+        # SIGTERM is what a shutdown sends every process: keep the record so the session comes
+        # back after the reboot. Removing a session is SIGUSR1 (remove_session cleans up too).
+        signal.signal(signal.SIGTERM, lambda *a: self.term_and_exit())
+        signal.signal(signal.SIGUSR1, lambda *a: self.kill_and_exit())
         self.spawn()
         sp = sock_path(self.sid)
         try:
@@ -472,6 +475,24 @@ class Holder:
     def kill_and_exit(self):
         self.kill()
         self.shutdown()
+
+    def term_and_exit(self):
+        m = read_meta(self.sid)
+        if m and m.get("holder_pid") == os.getpid():  # not if we are a hidden duplicate
+            m["term_at"] = time.time()
+            write_meta(self.sid, m)
+        if self.fd is not None and self.pid:
+            for sig in (signal.SIGHUP, signal.SIGTERM):
+                try:
+                    os.killpg(self.pid, sig)
+                except OSError:
+                    pass
+        try:
+            if os.stat(sock_path(self.sid)).st_ino == self.sock_ino:
+                os.unlink(sock_path(self.sid))
+        except (OSError, AttributeError):
+            pass
+        os._exit(0)
 
 
 def daemonize_holder(sid):
@@ -803,7 +824,63 @@ def live_conversations():
     return out
 
 
+KEEP = os.path.join(SDIR, "keep")
+
+
+def keep_path(sid):
+    return os.path.join(KEEP, sid + ".json")
+
+
+def sync_keep():
+    """Holders from before v1.5.2 delete their record when a shutdown SIGTERMs them, so a reboot
+    would forget every session. Keep a copy of each record; after a reboot (different boot id)
+    put back the ones that vanished. One that vanished in this same boot was closed: drop it."""
+    os.makedirs(KEEP, exist_ok=True)
+    now_boot = boot_id()
+    for fn in os.listdir(KEEP):
+        sid = fn[:-5]
+        if not fn.endswith(".json") or os.path.exists(meta_path(sid)):
+            continue
+        try:
+            with open(keep_path(sid)) as f:
+                k = json.load(f)
+        except Exception:
+            k = None
+        kb = (k or {}).get("boot_id")
+        if k and kb and kb != "?" and now_boot != "?" and kb != now_boot:
+            k["restored"] = time.time()
+            write_meta(sid, k)
+        else:
+            try:
+                os.unlink(keep_path(sid))
+            except OSError:
+                pass
+    for fn in os.listdir(SDIR):
+        if not fn.endswith(".json"):
+            continue
+        sid = fn[:-5]
+        try:
+            with open(meta_path(sid), "rb") as f:
+                cur = f.read()
+            with open(keep_path(sid), "rb") as f:
+                if f.read() == cur:
+                    continue
+        except FileNotFoundError:
+            pass
+        except OSError:
+            continue
+        if b'"holder_pid"' in cur:  # only records of sessions that actually started
+            tmp = keep_path(sid) + ".tmp"
+            with open(tmp, "wb") as f:
+                f.write(cur)
+            os.replace(tmp, keep_path(sid))
+
+
 def list_sessions():
+    try:
+        sync_keep()
+    except Exception:
+        pass
     out = []
     for fn in sorted(os.listdir(SDIR)):
         if not fn.endswith(".json"):
@@ -986,11 +1063,11 @@ def remove_session(sid):
     m = read_meta(sid)
     if m and m.get("holder_pid") and holder_alive(m, sid):
         try:
-            os.kill(m["holder_pid"], signal.SIGTERM)
+            os.kill(m["holder_pid"], signal.SIGUSR1)
         except OSError:
             pass
         time.sleep(0.2)
-    for p in (sock_path(sid), meta_path(sid), os.path.join(SDIR, sid + ".lock"), os.path.join(SDIR, sid + ".size")):
+    for p in (sock_path(sid), meta_path(sid), keep_path(sid), os.path.join(SDIR, sid + ".lock"), os.path.join(SDIR, sid + ".size")):
         try:
             os.unlink(p)
         except OSError:
@@ -1402,8 +1479,11 @@ def revive_all():
     default_locale(os.environ)
     stamp = time.strftime("%Y-%m-%d %H:%M:%S")
     for m in list_sessions():
-        if m.get("state") != "lost" or m.get("exited_at"):
-            continue  # alive, hidden, or its program had already ended before the reboot
+        if m.get("state") != "lost":
+            continue  # alive or hidden
+        ex, term = m.get("exited_at"), m.get("term_at")
+        if ex and not (term and term - ex < 120):
+            continue  # its program had ended on its own before the shutdown
         try:
             revive_session(m["id"])
             print("%s revived %s (%s) in %s" % (stamp, m["id"], m.get("name"), m.get("cwd")), flush=True)
